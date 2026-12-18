@@ -104,6 +104,8 @@ function assertDetailShape(detail, expectedId) {
     assert.equal(typeof q.before, "string");
     assert.equal(typeof q.after, "string");
     assert.equal(typeof q.star, "boolean");
+    assert.equal(typeof q.done, "boolean");
+    assert.equal(typeof q.wrong, "boolean");
     assert.ok(!qids.has(q.id), "题目 ID 不应重复");
     qids.add(q.id);
   }
@@ -123,21 +125,7 @@ function assertSummary(row, detail) {
     detail.questions.filter((q) => Boolean(q.wrong)).length,
     "列表 wrong 应与题目状态一致",
   );
-  if (typeof row.star === "number") {
-    assert.equal(
-      row.star,
-      detail.questions.filter((q) => q.star === true).length,
-      "列表 star 计数应与题目收藏状态一致",
-    );
-  } else if (typeof row.star === "boolean") {
-    assert.equal(
-      row.star,
-      detail.questions.some((q) => q.star === true),
-      "列表 star 应与题目收藏状态一致",
-    );
-  } else {
-    assert.fail("项目列表 star 类型异常");
-  }
+  assert.equal(row.star, detail.questions.filter(q => q.star).length);
 }
 
 async function expectError(res, status) {
@@ -193,8 +181,8 @@ describe("API 黑盒契约（node:test + fetch）", () => {
         assert.ok(Number.isInteger(row[key]) && row[key] >= 0);
       }
       assert.ok(
-        typeof row.star === "number" || typeof row.star === "boolean",
-        "项目 star 应为数字计数或布尔值",
+        Number.isSafeInteger(row.star) && row.star >= 0,
+        "项目 star 应为非负整数",
       );
     }
 
@@ -404,7 +392,7 @@ describe("API 黑盒契约（node:test + fetch）", () => {
       { answer: { x: 1 } },
       {},
     ]) {
-      await expectError(await postAnswer(projectA.id, qA.id, bad), 400);
+      await expectError(await postAnswerRaw(projectA.id, qA.id, JSON.stringify(bad)), 400);
     }
     await expectError(await postAnswer(projectA.id, qA.id, []), 400);
     await expectError(await postAnswerRaw(projectA.id, qA.id, "{not-json"), 400);

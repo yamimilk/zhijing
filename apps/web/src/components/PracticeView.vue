@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertCircle,
   ArrowRight,
@@ -36,9 +36,16 @@ const emit = defineEmits<{
   (e: 'toggle-star', questionId: string): void
   (e: 'retry-wrong', questionIds: string[]): void
   (e: 'restart'): void
+  (e: 'submitting-change', submitting: boolean): void
 }>()
 
-const currentIndex = ref<number>(props.session.startIndex)
+const totalCount = computed<number>(() => props.session.questionIds.length)
+const minIndex = computed<number>(() => {
+  const maxIndex = Math.max(0, totalCount.value - 1)
+  return Math.min(Math.max(0, props.session.startIndex), maxIndex)
+})
+
+const currentIndex = ref<number>(minIndex.value)
 const finished = ref<boolean>(false)
 const answerInput = ref<string>('')
 const submitting = ref<boolean>(false)
@@ -47,7 +54,12 @@ const lastAttemptAnswer = ref<string | null>(null)
 const showSource = ref<boolean>(false)
 const records = ref<Record<string, SessionRecord>>({})
 
-const totalCount = computed<number>(() => props.session.questionIds.length)
+let submitRequestSeq = 0
+let isUnmounted = false
+
+const cannotExit = computed<boolean>(
+  () => submitting.value || Boolean(props.starringQuestionId),
+)
 
 const currentQuestionId = computed<string | undefined>(
   () => props.session.questionIds[currentIndex.value],
@@ -125,11 +137,18 @@ const sessionSummary = computed(() => {
   }
 })
 
+function setSubmitting(value: boolean): void {
+  if (submitting.value === value) return
+  submitting.value = value
+  emit('submitting-change', value)
+}
+
 watch(
   () => props.session,
-  (nextSession) => {
-    const maxIndex = Math.max(0, nextSession.questionIds.length - 1)
-    currentIndex.value = Math.min(Math.max(0, nextSession.startIndex), maxIndex)
+  () => {
+    submitRequestSeq += 1
+    setSubmitting(false)
+    currentIndex.value = minIndex.value
     finished.value = false
     records.value = {}
     answerInput.value = ''
@@ -138,6 +157,12 @@ watch(
     showSource.value = false
   },
 )
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  submitRequestSeq += 1
+  setSubmitting(false)
+})
 
 watch(currentQuestionId, () => {
   const rec = currentRecord.value
@@ -151,25 +176,57 @@ async function sendAnswer(rawAnswer: string): Promise<void> {
   const q = currentQuestion.value
   if (!q || submitting.value) return
 
-  submitting.value = true
+  const requestSeq = ++submitRequestSeq
+  const requestProjectId = props.projectId
+  const requestSession = props.session
+  const requestQuestionId = q.id
+
+  setSubmitting(true)
   submitError.value = null
   lastAttemptAnswer.value = rawAnswer
 
   try {
-    const response = await submitQuestionAnswer(props.projectId, q.id, rawAnswer)
+    const response = await submitQuestionAnswer(
+      requestProjectId,
+      requestQuestionId,
+      rawAnswer,
+    )
+    if (
+      isUnmounted ||
+      requestSeq !== submitRequestSeq ||
+      props.projectId !== requestProjectId ||
+      props.session !== requestSession ||
+      currentQuestionId.value !== requestQuestionId
+    ) {
+      return
+    }
     records.value = {
       ...records.value,
-      [q.id]: {
+      [requestQuestionId]: {
         submitted: rawAnswer,
         revealedOnly: rawAnswer.length === 0,
         response,
       },
     }
-    emit('answered', { questionId: q.id, correct: response.correct })
+    emit('answered', {
+      questionId: requestQuestionId,
+      correct: response.correct,
+    })
   } catch (err: unknown) {
+    if (
+      isUnmounted ||
+      requestSeq !== submitRequestSeq ||
+      props.projectId !== requestProjectId ||
+      props.session !== requestSession ||
+      currentQuestionId.value !== requestQuestionId
+    ) {
+      return
+    }
     submitError.value = getErrorMessage(err, '提交失败，请重试')
   } finally {
-    submitting.value = false
+    if (requestSeq === submitRequestSeq) {
+      setSubmitting(false)
+    }
   }
 }
 
@@ -202,13 +259,30 @@ function handleRedoCurrent(): void {
   showSource.value = false
 }
 
+function handleExit(): void {
+  if (cannotExit.value) return
+  emit('exit')
+}
+
+function handleRetryWrong(): void {
+  if (cannotExit.value) return
+  emit('retry-wrong', sessionSummary.value.wrongIds)
+}
+
+function handleRestart(): void {
+  if (cannotExit.value) return
+  emit('restart')
+}
+
 function goPrev(): void {
-  if (currentIndex.value > 0) {
+  if (submitting.value) return
+  if (currentIndex.value > minIndex.value) {
     currentIndex.value -= 1
   }
 }
 
 function goNext(): void {
+  if (submitting.value) return
   if (currentIndex.value + 1 < totalCount.value) {
     currentIndex.value += 1
   } else {
@@ -220,7 +294,12 @@ function goNext(): void {
 <template>
   <section class="practice-section" aria-label="答题练习">
     <div class="practice-header">
-      <button type="button" class="back-btn" @click="emit('exit')">
+      <button
+        type="button"
+        class="back-btn"
+        :disabled="cannotExit"
+        @click="handleExit"
+      >
         <ChevronLeft :size="16" />
         <span>返回</span>
       </button>
@@ -235,7 +314,7 @@ function goNext(): void {
         type="button"
         class="star-icon-btn"
         :class="{ starred: currentQuestion.star }"
-        :disabled="starringQuestionId === currentQuestion.id"
+        :disabled="Boolean(starringQuestionId)"
         :aria-label="currentQuestion.star ? '取消收藏' : '收藏本题'"
         @click="emit('toggle-star', currentQuestion.id)"
       >
@@ -259,7 +338,12 @@ function goNext(): void {
       </div>
       <h2 class="state-title">当前没有可练习的题目</h2>
       <p class="state-desc">可以切换其他章节或项目继续刷题。</p>
-      <button type="button" class="btn btn-primary" @click="emit('exit')">
+      <button
+        type="button"
+        class="btn btn-primary"
+        :disabled="cannotExit"
+        @click="handleExit"
+      >
         返回首页
       </button>
     </div>
@@ -297,14 +381,20 @@ function goNext(): void {
         v-if="sessionSummary.wrongIds.length > 0"
         type="button"
         class="btn btn-primary btn-block"
-        @click="emit('retry-wrong', sessionSummary.wrongIds)"
+        :disabled="cannotExit"
+        @click="handleRetryWrong"
       >
         <RotateCcw :size="16" />
         <span>错题重练（{{ sessionSummary.wrongIds.length }} 题）</span>
       </button>
 
       <div class="practice-nav-row" style="width: 100%">
-        <button type="button" class="btn btn-secondary" @click="emit('restart')">
+        <button
+          type="button"
+          class="btn btn-secondary"
+          :disabled="cannotExit"
+          @click="handleRestart"
+        >
           <RefreshCw :size="15" />
           <span>再练一轮</span>
         </button>
@@ -312,7 +402,8 @@ function goNext(): void {
           type="button"
           class="btn"
           :class="sessionSummary.wrongIds.length > 0 ? 'btn-secondary' : 'btn-primary'"
-          @click="emit('exit')"
+          :disabled="cannotExit"
+          @click="handleExit"
         >
           返回首页
         </button>
@@ -444,7 +535,7 @@ function goNext(): void {
             <button
               type="button"
               class="btn btn-secondary"
-              :disabled="currentIndex === 0"
+              :disabled="currentIndex <= minIndex"
               @click="goPrev"
             >
               上一题

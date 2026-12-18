@@ -56,5 +56,15 @@ test('移动版联调', async t => {
   await click('提交答案');
   await click('查看原文');
   await page.locator('.source-panel').getByText(/主键/).waitFor();
+  assert.equal(await page.getByRole('button', { name: '上一题' }).isDisabled(), true);
+  await click('返回');
+  for (const title of ['咖啡入门', '系统架构设计师']) {
+    await page.getByLabel('切换刷题项目').click();
+    await page.locator('.project-menu').getByText(title).first().click();
+    await page.locator('.hero-banner').getByText(title).waitFor();
+    await fits();
+    const summary = await page.locator('.hero-banner').innerText();
+    assert.match(summary, title === '咖啡入门' ? /错题\s*0.*收藏\s*0/s : /错题\s*1.*收藏\s*1/s);
+  }
   assert.deepEqual(errors, []);
 });

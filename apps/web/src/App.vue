@@ -57,10 +57,15 @@ const reviewFilter = ref<ReviewFilter>('wrong')
 
 // Star request state
 const starringQuestionId = ref<string | null>(null)
+const submittingAnswer = ref<boolean>(false)
 const actionError = ref<string | null>(null)
 const pendingStarRetry = ref<{ questionId: string; targetStar: boolean } | null>(null)
 
 let detailRequestSeq = 0
+
+const isMutationPending = computed<boolean>(
+  () => Boolean(starringQuestionId.value) || submittingAnswer.value,
+)
 
 const currentProjectSummary = computed<ProjectSummary | undefined>(() =>
   projects.value.find((item) => item.id === selectedProjectId.value),
@@ -250,13 +255,20 @@ async function loadInitial(): Promise<void> {
   }
 }
 
+function toggleProjectMenu(): void {
+  if (isMutationPending.value) return
+  projectMenuOpen.value = !projectMenuOpen.value
+}
+
 function selectProject(projectId: string): void {
+  if (isMutationPending.value) return
   projectMenuOpen.value = false
   if (projectId === selectedProjectId.value && projectDetail.value && !detailError.value) {
     return
   }
   selectedProjectId.value = projectId
   activeSession.value = null
+  submittingAnswer.value = false
   bankChapterId.value = 'all'
   bankStatus.value = 'all'
   bankQuery.value = ''
@@ -392,6 +404,19 @@ function handleQuestionAnswered(payload: {
   syncProjectSummaryFromDetail()
 }
 
+function handleExitPractice(): void {
+  if (isMutationPending.value) return
+  activeSession.value = null
+  submittingAnswer.value = false
+}
+
+function handleSubmittingChange(submitting: boolean): void {
+  submittingAnswer.value = submitting
+  if (submitting) {
+    projectMenuOpen.value = false
+  }
+}
+
 async function applyStarToggle(
   questionId: string,
   targetStar: boolean,
@@ -401,15 +426,35 @@ async function applyStarToggle(
   const target = detail.questions.find((q) => q.id === questionId)
   if (!target) return
 
+  const requestProjectId = detail.id
+  const requestDetailSeq = detailRequestSeq
+
   starringQuestionId.value = questionId
+  projectMenuOpen.value = false
   actionError.value = null
   pendingStarRetry.value = null
 
   try {
-    const result = await updateQuestionStar(detail.id, questionId, targetStar)
-    target.star = result.star
+    const result = await updateQuestionStar(requestProjectId, questionId, targetStar)
+    if (
+      requestDetailSeq !== detailRequestSeq ||
+      projectDetail.value?.id !== requestProjectId
+    ) {
+      return
+    }
+    const currentTarget = projectDetail.value.questions.find(
+      (q) => q.id === questionId,
+    )
+    if (!currentTarget) return
+    currentTarget.star = result.star
     syncProjectSummaryFromDetail()
   } catch (err: unknown) {
+    if (
+      requestDetailSeq !== detailRequestSeq ||
+      projectDetail.value?.id !== requestProjectId
+    ) {
+      return
+    }
     actionError.value = getErrorMessage(err, '收藏状态更新失败，请重试')
     pendingStarRetry.value = { questionId, targetStar }
   } finally {
@@ -459,8 +504,8 @@ onMounted(() => {
           aria-haspopup="listbox"
           :aria-expanded="projectMenuOpen"
           aria-label="切换刷题项目"
-          :disabled="loadingProjects || projects.length === 0"
-          @click="projectMenuOpen = !projectMenuOpen"
+          :disabled="loadingProjects || projects.length === 0 || isMutationPending"
+          @click="toggleProjectMenu"
         >
           <span class="brand-mark">知</span>
           <span class="project-trigger-text">
@@ -497,6 +542,7 @@ onMounted(() => {
             class="project-option"
             :class="{ active: item.id === selectedProjectId }"
             :aria-selected="item.id === selectedProjectId"
+            :disabled="isMutationPending"
             @click="selectProject(item.id)"
           >
             <div class="project-option-main">
@@ -616,11 +662,12 @@ onMounted(() => {
         :questions-by-id="questionsById"
         :chapters-by-id="chaptersById"
         :starring-question-id="starringQuestionId"
-        @exit="activeSession = null"
+        @exit="handleExitPractice"
         @answered="handleQuestionAnswered"
         @toggle-star="handleToggleStar"
         @retry-wrong="startWrongPractice"
         @restart="restartCurrentSession"
+        @submitting-change="handleSubmittingChange"
       />
 
       <!-- Tab 1: 练习 (首页) -->
@@ -868,7 +915,7 @@ onMounted(() => {
                 type="button"
                 class="star-icon-btn"
                 :class="{ starred: q.star }"
-                :disabled="starringQuestionId === q.id"
+                :disabled="Boolean(starringQuestionId)"
                 :aria-label="q.star ? '取消收藏' : '收藏题目'"
                 @click="handleToggleStar(q.id)"
               >
@@ -979,7 +1026,7 @@ onMounted(() => {
                 type="button"
                 class="star-icon-btn"
                 :class="{ starred: q.star }"
-                :disabled="starringQuestionId === q.id"
+                :disabled="Boolean(starringQuestionId)"
                 :aria-label="q.star ? '取消收藏' : '收藏题目'"
                 @click="handleToggleStar(q.id)"
               >
@@ -1095,6 +1142,7 @@ onMounted(() => {
               type="button"
               class="project-stat-row"
               :class="{ active: item.id === selectedProjectId }"
+              :disabled="isMutationPending"
               @click="selectProject(item.id)"
             >
               <div class="project-option-main">
