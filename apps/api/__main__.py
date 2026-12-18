@@ -43,6 +43,8 @@ def import_records(engine, path: Path):
 
 def main():
     action = sys.argv[1] if len(sys.argv) > 1 else "serve"
+    if action not in {"db", "upgrade", "import", "serve"} or len(sys.argv) > 2:
+        raise SystemExit("Expected db, upgrade, import or serve")
     if action == "db":
         start_db()
         return
@@ -53,8 +55,6 @@ def main():
             print("Imported:", import_records(engine, HOME / "demo-v1.sqlite"))
         elif action == "serve":
             uvicorn.run(create_app(engine), host="127.0.0.1", port=8787)
-        elif action != "upgrade":
-            raise SystemExit("Expected db, upgrade, import or serve")
     finally:
         engine.dispose()
 
