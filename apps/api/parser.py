@@ -451,14 +451,28 @@ def _decompress_bounded(raw: bytes, max_bytes: int) -> tuple[bytes | None, bool]
 
 
 def _resolve_pdf_page_order(data: bytes, objects: dict[int, bytes]) -> list[int] | None:
-    """Resolve ordered /Type /Page objects from the latest trailer /Root Catalog -> /Pages tree."""
-    trailer_roots = [
-        int(m.group(1))
-        for m in re.finditer(rb"trailer\b.*?/Root\s+(\d+)\s+\d+\s+R", data, re.DOTALL)
-    ]
-    if not trailer_roots:
+    """Resolve ordered /Type /Page objects strictly from the final revision's trailer /Root."""
+    # Reject PDFs containing XRef streams so we never fall back to a stale earlier trailer
+    if re.search(rb"/Type\s*/XRef\b", data):
         return None
-    catalog_num = trailer_roots[-1]
+    trailer_pos = data.rfind(b"trailer")
+    if trailer_pos < 0:
+        return None
+    tail = data[trailer_pos + len(b"trailer") :]
+    # Ensure no newer object revision appears after the last trailer
+    if re.search(rb"\bendobj\b", tail):
+        return None
+    dict_start = tail.find(b"<<")
+    if dict_start < 0 or dict_start > 128:
+        return None
+    dict_end = tail.find(b">>", dict_start + 2, dict_start + 4096)
+    if dict_end < 0:
+        return None
+    trailer_dict = tail[dict_start : dict_end + 2]
+    root_match = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", trailer_dict)
+    if not root_match:
+        return None
+    catalog_num = int(root_match.group(1))
     catalog_body = objects.get(catalog_num)
     if catalog_body is None or not re.search(rb"/Type\s*/Catalog\b", catalog_body):
         return None
@@ -517,7 +531,12 @@ def _read_pdf_content_stream(
     filter_match = re.search(rb"/Filter\s*(/\w+|\[[^\]]*\])", header)
     if filter_match:
         filter_spec = filter_match.group(1)
-        if filter_spec not in {b"/FlateDecode", b"[/FlateDecode]", b"[ /FlateDecode ]"}:
+        if filter_spec.startswith(b"["):
+            inner = filter_spec[1:-1].strip()
+            filters = re.findall(rb"/[A-Za-z0-9]+", inner)
+            if not inner or filters != [b"/FlateDecode"] or re.sub(rb"/[A-Za-z0-9]+|\s+", b"", inner):
+                return None, "包含未支持的流压缩过滤器"
+        elif filter_spec != b"/FlateDecode":
             return None, "包含未支持的流压缩过滤器"
         decoded, exceeded = _decompress_bounded(raw_stream, remaining_budget[0])
         if exceeded:

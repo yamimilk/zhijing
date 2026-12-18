@@ -293,6 +293,34 @@ def test_upload_pdf_page_tree_encoding_and_validation_guards(make_client):
     assert r_deep.status_code == 201
     assert r_deep.json()["document"]["parseStatus"] == "needs_review"
 
+    # Incremental PDF whose latest revision uses an XRef stream MUST NOT fall back to old trailer
+    xref_inc_pdf = (
+        inc_pdf
+        + b"20 0 obj\n<< /Type /XRef /Root 10 0 R /Length 0 >>\nstream\n\nendstream\nendobj\n%%EOF\n"
+    )
+    r_xref = alice.post(f"/api/workspace/projects/{pid}/documents?filename=xref_inc.pdf", content=xref_inc_pdf)
+    assert r_xref.status_code == 201
+    assert r_xref.json()["document"]["parseStatus"] == "needs_review"
+
+    # Valid whitespace inside single-filter FlateDecode array is accepted
+    flate_body = zlib.compress(_pdf_utf16_stream("数组过滤器测试文本。"))
+    ws_filter_pdf = (
+        b"%PDF-1.7\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+        b"4 0 obj\n<< /Filter [\n  /FlateDecode\n] /Length "
+        + str(len(flate_body)).encode("ascii")
+        + b" >>\nstream\n"
+        + flate_body
+        + b"\nendstream\nendobj\n"
+        b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+    r_wsf = alice.post(f"/api/workspace/projects/{pid}/documents?filename=ws_filter.pdf", content=ws_filter_pdf)
+    assert r_wsf.status_code == 201, r_wsf.text
+    assert r_wsf.json()["document"]["parseStatus"] == "parsed"
+    assert "数组过滤器测试文本" in r_wsf.json()["passages"][0]["content"]
+
     # Encrypted PDF isolated as failed
     enc_pdf = _make_pdf_pages([], encrypted=True)
     r_enc = alice.post(f"/api/workspace/projects/{pid}/documents?filename=locked.pdf", content=enc_pdf)
