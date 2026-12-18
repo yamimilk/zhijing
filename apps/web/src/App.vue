@@ -668,7 +668,6 @@ async function refreshProjectsSilently(): Promise<void> {
   }
   const sessionSeq = authSessionSeq
   const listSeq = ++projectsRequestSeq
-  const detailSnapshot = detailRequestSeq
   const signal = sessionAbortController?.signal
   try {
     const list = await fetchProjects(signal)
@@ -681,22 +680,24 @@ async function refreshProjectsSilently(): Promise<void> {
         : list[0]?.id ?? ''
     selectedProjectId.value = targetId
     if (targetId) {
-      if (detailRequestSeq !== detailSnapshot || loadingDetail.value) {
+      if (loadingDetail.value) {
         pendingSilentRefresh = true
         return
       }
+      const detailSnapshot = detailRequestSeq
       const detail = await fetchProjectDetail(targetId, signal)
-      if (
-        sessionSeq !== authSessionSeq ||
-        listSeq !== projectsRequestSeq ||
-        detailRequestSeq !== detailSnapshot ||
-        loadingDetail.value
-      ) {
+      if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq) return
+      if (loadingDetail.value) {
+        pendingSilentRefresh = true
+        return
+      }
+      if (detailRequestSeq !== detailSnapshot) {
+        void refreshProjectsSilently()
         return
       }
       projectDetail.value = detail
       syncProjectSummaryFromDetail()
-    } else if (detailRequestSeq === detailSnapshot && !loadingDetail.value) {
+    } else if (!loadingDetail.value) {
       projectDetail.value = null
     }
   } catch (err: unknown) {

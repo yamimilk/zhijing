@@ -154,13 +154,13 @@ async function loadDetail(pid: string): Promise<void> {
   const seq = ++loadSeq
   controller?.abort()
   controller = new AbortController()
-  if (formOwnerProjectId && formOwnerProjectId !== pid) {
+  const switchedProject = Boolean(formOwnerProjectId && formOwnerProjectId !== pid)
+  if (switchedProject) {
     resetProjectScopedForms()
   }
   formOwnerProjectId = pid
   if (detail.value?.project.id !== pid) {
     detail.value = null
-    manualPassageId.value = ''
   }
   loadingDetail.value = true
   studioError.value = null
@@ -168,18 +168,21 @@ async function loadDetail(pid: string): Promise<void> {
     const res = await fetchWorkspaceDetail(pid, controller.signal)
     if (seq !== loadSeq) return
     detail.value = res
-    if (
-      res.passages.length > 0 &&
-      !res.passages.some((p) => p.id === manualPassageId.value)
-    ) {
-      manualPassageId.value = res.passages[0]?.id ?? ''
-    } else if (res.passages.length === 0) {
+    const hasManualDraft = Boolean(
+      manualKeypoint.value.trim() || manualAnswerText.value || manualReason.value.trim(),
+    )
+    if (res.passages.length === 0) {
       manualPassageId.value = ''
+    } else if (manualPassageId.value) {
+      if (!res.passages.some((p) => p.id === manualPassageId.value)) {
+        manualPassageId.value = hasManualDraft ? '' : (res.passages[0]?.id ?? '')
+      }
+    } else if (!hasManualDraft) {
+      manualPassageId.value = res.passages[0]?.id ?? ''
     }
   } catch (err: unknown) {
     if (seq !== loadSeq) return
     detail.value = null
-    manualPassageId.value = ''
     handleError(err, '审核工作台数据加载失败')
   } finally {
     if (seq === loadSeq) {
@@ -621,6 +624,7 @@ onBeforeUnmount(() => {
             aria-label="选择原文片段"
             :disabled="busy"
           >
+            <option value="" disabled>请选择原文片段</option>
             <option v-for="p in detail.passages" :key="p.id" :value="p.id">
               {{ p.chapterTitle }} · {{ p.content.slice(0, 24) }}
             </option>
