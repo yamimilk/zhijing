@@ -522,6 +522,17 @@ def _extract_top_level_pdf_dict(tail: bytes, start_idx: int, max_scan: int = 409
             depth += 1
             i += 2
             continue
+        if ch == ord("<"):
+            # Skip hexadecimal string literal <...> so trailing > never merges into >>
+            i += 1
+            while i < limit and tail[i] != ord(">"):
+                i += 1
+            if i >= limit:
+                return None
+            i += 1
+            if depth == 1:
+                top.append(32)
+            continue
         if i + 1 < limit and tail[i : i + 2] == b">>":
             depth -= 1
             i += 2
@@ -534,23 +545,26 @@ def _extract_top_level_pdf_dict(tail: bytes, start_idx: int, max_scan: int = 409
     return bytes(top) if depth == 0 else None
 
 
-def _resolve_pdf_page_order(data: bytes, objects: dict[int, bytes]) -> list[int] | None:
+def _resolve_pdf_page_order(
+    data: bytes, objects: dict[int, bytes], last_obj_end: int
+) -> list[int] | None:
     """Resolve ordered /Type /Page objects strictly from the final revision's trailer /Root."""
-    if _has_xref_stream_object(objects):
+    if _has_xref_stream_object(objects) or last_obj_end <= 0:
         return None
-    last_endobj = data.rfind(b"endobj")
-    if last_endobj < 0:
-        return None
-    post_obj_tail = data[last_endobj + len(b"endobj") :]
+    post_obj_tail = data[last_obj_end:]
     if len(post_obj_tail) > 16384:
         post_obj_tail = post_obj_tail[-16384:]
     cleaned_tail = _strip_pdf_comments(post_obj_tail)
-    trailer_matches = list(re.finditer(rb"(?<![A-Za-z0-9_/])trailer\s*<<", cleaned_tail))
+    trailer_matches = list(re.finditer(rb"(?<![A-Za-z0-9_/])trailer(?![A-Za-z0-9_])", cleaned_tail))
     if not trailer_matches:
         return None
-    last_match = trailer_matches[-1]
-    dict_start = last_match.end() - 2
-    top_level = _extract_top_level_pdf_dict(cleaned_tail, dict_start)
+    last_trailer = trailer_matches[-1]
+    pos = last_trailer.end()
+    while pos < len(cleaned_tail) and cleaned_tail[pos] in b" \t\r\n\x0c":
+        pos += 1
+    if cleaned_tail[pos : pos + 2] != b"<<":
+        return None
+    top_level = _extract_top_level_pdf_dict(cleaned_tail, pos)
     if top_level is None:
         return None
     root_match = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", top_level)
@@ -651,8 +665,10 @@ def _parse_pdf(filename: str, data: bytes) -> dict:
             "passages": [],
         }
 
-    objects = {int(m.group(1)): m.group(2) for m in _PDF_OBJ_RE.finditer(data)}
-    ordered_pages = _resolve_pdf_page_order(data, objects)
+    obj_matches = list(_PDF_OBJ_RE.finditer(data))
+    objects = {int(m.group(1)): m.group(2) for m in obj_matches}
+    last_obj_end = obj_matches[-1].end() if obj_matches else 0
+    ordered_pages = _resolve_pdf_page_order(data, objects, last_obj_end)
     if not ordered_pages:
         return {
             "status": "needs_review",
