@@ -1,5 +1,5 @@
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy.dialects.postgresql import insert
 
@@ -7,9 +7,20 @@ from .auth import now_utc
 from .database import (
     review_audit_logs,
     review_questions,
+    source_documents,
     source_passages,
     user_progress,
     user_projects,
+)
+from .parser import (
+    MAX_UPLOAD_BYTES,
+    PARSER_VERSION,
+    bytes_sha256,
+    delete_private_blob,
+    new_document_id,
+    parse_document,
+    sanitize_filename,
+    store_private_blob,
 )
 from .review import (
     ALLOWED_TRANSITIONS,
@@ -76,6 +87,24 @@ def _iso(dt) -> str:
     return dt.isoformat() if dt is not None else ""
 
 
+async def _read_upload_bytes(request: Request) -> bytes:
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_UPLOAD_BYTES:
+                raise HTTPException(413, "文件大小超过 5 MB 限制")
+        except ValueError:
+            pass
+    buf = bytearray()
+    async for chunk in request.stream():
+        if len(buf) + len(chunk) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "文件大小超过 5 MB 限制")
+        buf.extend(chunk)
+    if not buf:
+        raise HTTPException(400, "上传文件内容为空")
+    return bytes(buf)
+
+
 def load_user_practice_projects(engine, user_id: str) -> dict:
     """Load current user's personal projects with ONLY approved questions for practice endpoints."""
     with engine.connect() as conn:
@@ -97,6 +126,8 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
             .select_from(
                 review_questions.join(
                     source_passages, review_questions.c.passage_id == source_passages.c.id
+                ).outerjoin(
+                    source_documents, source_passages.c.document_id == source_documents.c.id
                 )
             )
             .where(
@@ -105,6 +136,10 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
                     review_questions.c.project_id.in_(proj_ids),
                     review_questions.c.status == "approved",
                     source_passages.c.has_conflict.is_(False),
+                    sa.or_(
+                        source_passages.c.document_id.is_(None),
+                        source_passages.c.version == source_documents.c.version,
+                    ),
                 )
             )
             .order_by(review_questions.c.created_at.asc(), review_questions.c.id.asc())
@@ -172,27 +207,94 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             raise HTTPException(404, "原文片段不存在")
         return row
 
-    def _serialize_passage(row) -> dict:
+    def _serialize_document(row) -> dict:
         return {
             "id": row.id,
             "projectId": row.project_id,
+            "filename": row.filename,
+            "fileExt": row.file_ext,
+            "fileHash": row.file_hash,
+            "byteSize": row.byte_size,
+            "parserVersion": row.parser_version,
+            "parseStatus": row.parse_status,
+            "parseError": row.parse_error,
+            "passageCount": row.passage_count,
+            "version": row.version,
+            "createdAt": _iso(row.created_at),
+            "updatedAt": _iso(row.updated_at),
+        }
+
+    def _lock_passage_with_doc(conn, user_id: str, pid: str, sid: str):
+        """Acquire locks in canonical order: source_documents -> source_passages."""
+        doc_id = conn.scalar(
+            sa.select(source_passages.c.document_id).where(
+                sa.and_(
+                    source_passages.c.id == sid,
+                    source_passages.c.project_id == pid,
+                    source_passages.c.user_id == user_id,
+                )
+            )
+        )
+        doc_version = None
+        if doc_id:
+            doc_version = conn.scalar(
+                sa.select(source_documents.c.version)
+                .where(
+                    sa.and_(
+                        source_documents.c.id == doc_id,
+                        source_documents.c.project_id == pid,
+                        source_documents.c.user_id == user_id,
+                    )
+                )
+                .with_for_update()
+            )
+        passage = conn.execute(
+            sa.select(source_passages)
+            .where(
+                sa.and_(
+                    source_passages.c.id == sid,
+                    source_passages.c.project_id == pid,
+                    source_passages.c.user_id == user_id,
+                )
+            )
+            .with_for_update()
+        ).first()
+        if passage is None:
+            raise HTTPException(404, "原文片段不存在")
+        superseded = bool(passage.document_id) and (
+            doc_version is None or passage.version < doc_version
+        )
+        return passage, superseded
+
+    def _serialize_passage(row, *, superseded: bool = False) -> dict:
+        return {
+            "id": row.id,
+            "projectId": row.project_id,
+            "documentId": row.document_id,
             "chapterTitle": row.chapter_title,
             "location": row.location,
             "content": row.content,
             "sourceHash": row.source_hash,
-            "hasConflict": bool(row.has_conflict),
+            "hasConflict": bool(row.has_conflict) or superseded,
             "conflictNote": row.conflict_note,
+            "superseded": superseded,
             "version": row.version,
             "createdAt": _iso(row.created_at),
         }
 
-    def _serialize_question(q_row, passage_row, audits: list) -> dict:
+    def _serialize_question(q_row, passage_row, audits: list, *, superseded: bool = False) -> dict:
+        effective_conflict = bool(passage_row.has_conflict) or superseded
+        effective_note = (
+            passage_row.conflict_note
+            if passage_row.conflict_note
+            else ("原件已替换，旧版片段不可发布" if superseded else "")
+        )
         check = verify_cloze_evidence(
             passage_row.content,
             q_row.start_offset,
             q_row.end_offset,
-            passage_has_conflict=bool(passage_row.has_conflict),
-            conflict_note=passage_row.conflict_note,
+            passage_has_conflict=effective_conflict,
+            conflict_note=effective_note,
         )
         return {
             "id": q_row.id,
@@ -318,6 +420,16 @@ def build_workspace_router(engine, require_user) -> APIRouter:
     def get_project_workspace(pid: str, user: dict = Depends(require_user)):
         with engine.connect() as conn:
             proj = _get_owned_project(conn, user["id"], pid)
+            documents = conn.execute(
+                sa.select(source_documents)
+                .where(
+                    sa.and_(
+                        source_documents.c.user_id == user["id"],
+                        source_documents.c.project_id == pid,
+                    )
+                )
+                .order_by(source_documents.c.created_at.desc(), source_documents.c.id.asc())
+            ).fetchall()
             passages = conn.execute(
                 sa.select(source_passages)
                 .where(
@@ -349,6 +461,11 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 for a in audit_rows:
                     audits_by_q[a.question_id].append(a)
 
+        doc_versions = {d.id: d.version for d in documents}
+        superseded_by_pid = {
+            p.id: (p.document_id is not None and p.version < doc_versions.get(p.document_id, p.version + 1))
+            for p in passages
+        }
         passages_by_id = {p.id: p for p in passages}
         counts = {"draft": 0, "pending_review": 0, "approved": 0, "rejected": 0, "suspended": 0}
         serialized_questions = []
@@ -357,7 +474,11 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 counts[q.status] += 1
             passage_row = passages_by_id.get(q.passage_id)
             if passage_row is not None:
-                serialized_questions.append(_serialize_question(q, passage_row, audits_by_q[q.id]))
+                serialized_questions.append(
+                    _serialize_question(
+                        q, passage_row, audits_by_q[q.id], superseded=superseded_by_pid[passage_row.id]
+                    )
+                )
 
         return {
             "project": {
@@ -370,14 +491,27 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 "counts": counts,
                 "createdAt": _iso(proj.created_at),
             },
-            "passages": [_serialize_passage(p) for p in passages],
+            "documents": [_serialize_document(d) for d in documents],
+            "passages": [_serialize_passage(p, superseded=superseded_by_pid[p.id]) for p in passages],
             "questions": serialized_questions,
         }
 
     @router.delete("/projects/{pid}")
     def delete_project(pid: str, user: dict = Depends(require_user)):
+        blobs_to_delete: list[str] = []
         with engine.begin() as conn:
             _get_owned_project(conn, user["id"], pid)
+            blobs_to_delete = [
+                r[0]
+                for r in conn.execute(
+                    sa.select(source_documents.c.storage_relpath).where(
+                        sa.and_(
+                            source_documents.c.user_id == user["id"],
+                            source_documents.c.project_id == pid,
+                        )
+                    )
+                ).fetchall()
+            ]
             conn.execute(
                 sa.delete(user_progress).where(
                     sa.and_(
@@ -391,7 +525,313 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                     sa.and_(user_projects.c.id == pid, user_projects.c.user_id == user["id"])
                 )
             )
+        for relpath in blobs_to_delete:
+            delete_private_blob(relpath)
         return {"ok": True}
+
+    @router.post("/projects/{pid}/documents", status_code=201)
+    async def upload_document(
+        pid: str,
+        request: Request,
+        filename: str = Query(..., min_length=1, max_length=255),
+        user: dict = Depends(require_user),
+    ):
+        try:
+            clean_name, ext = sanitize_filename(filename)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        data = await _read_upload_bytes(request)
+        with engine.connect() as conn:
+            _get_owned_project(conn, user["id"], pid)
+
+        file_hash = bytes_sha256(data)
+        doc_id = new_document_id()
+        parsed = parse_document(clean_name, ext, data)
+        relpath = store_private_blob(user["id"], pid, doc_id, 1, data)
+        now = now_utc()
+        created_passages = []
+        try:
+            with engine.begin() as conn:
+                _get_owned_project(conn, user["id"], pid)
+                conn.execute(
+                    insert(source_documents).values(
+                        id=doc_id,
+                        user_id=user["id"],
+                        project_id=pid,
+                        filename=clean_name,
+                        file_ext=ext,
+                        file_hash=file_hash,
+                        byte_size=len(data),
+                        storage_relpath=relpath,
+                        parser_version=PARSER_VERSION,
+                        parse_status=parsed["status"],
+                        parse_error=parsed["error"],
+                        passage_count=len(parsed["passages"]),
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                mark_conflict = parsed["status"] == "needs_review"
+                for item in parsed["passages"]:
+                    sid = new_passage_id()
+                    conn.execute(
+                        insert(source_passages).values(
+                            id=sid,
+                            user_id=user["id"],
+                            project_id=pid,
+                            document_id=doc_id,
+                            chapter_title=item["chapterTitle"],
+                            location=item["location"],
+                            content=item["content"],
+                            source_hash=content_hash(item["content"]),
+                            has_conflict=mark_conflict,
+                            conflict_note=parsed["error"] if mark_conflict else "",
+                            version=1,
+                            created_at=now,
+                        )
+                    )
+                    created_passages.append(_serialize_passage(_get_owned_passage(conn, user["id"], pid, sid)))
+                doc_row = conn.execute(
+                    sa.select(source_documents).where(source_documents.c.id == doc_id)
+                ).first()
+        except sa.exc.IntegrityError as exc:
+            delete_private_blob(relpath)
+            raise HTTPException(409, "该项目已上传过相同内容的文件（哈希一致）") from exc
+        except Exception:
+            delete_private_blob(relpath)
+            raise
+
+        return {"document": _serialize_document(doc_row), "passages": created_passages}
+
+    @router.put("/projects/{pid}/documents/{doc_id}/replace")
+    async def replace_document(
+        pid: str,
+        doc_id: str,
+        request: Request,
+        filename: str = Query(..., min_length=1, max_length=255),
+        user: dict = Depends(require_user),
+    ):
+        try:
+            clean_name, ext = sanitize_filename(filename)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        data = await _read_upload_bytes(request)
+        with engine.connect() as conn:
+            existing = conn.execute(
+                sa.select(source_documents).where(
+                    sa.and_(
+                        source_documents.c.id == doc_id,
+                        source_documents.c.project_id == pid,
+                        source_documents.c.user_id == user["id"],
+                    )
+                )
+            ).first()
+            if existing is None:
+                raise HTTPException(404, "资料文件不存在")
+
+        file_hash = bytes_sha256(data)
+        parsed = parse_document(clean_name, ext, data)
+        now = now_utc()
+        new_relpath = ""
+        old_relpath = ""
+        suspended_count = 0
+        created_passages = []
+        try:
+            with engine.begin() as conn:
+                doc_row = conn.execute(
+                    sa.select(source_documents)
+                    .where(
+                        sa.and_(
+                            source_documents.c.id == doc_id,
+                            source_documents.c.project_id == pid,
+                            source_documents.c.user_id == user["id"],
+                        )
+                    )
+                    .with_for_update()
+                ).first()
+                if doc_row is None:
+                    raise HTTPException(404, "资料文件不存在")
+
+                next_version = doc_row.version + 1
+                old_relpath = doc_row.storage_relpath
+                new_relpath = store_private_blob(user["id"], pid, doc_id, next_version, data)
+
+                # Isolate previous version passages and auto-suspend dependent questions
+                old_passages = conn.execute(
+                    sa.select(source_passages)
+                    .where(
+                        sa.and_(
+                            source_passages.c.document_id == doc_id,
+                            source_passages.c.user_id == user["id"],
+                        )
+                    )
+                    .with_for_update()
+                ).fetchall()
+                old_passage_ids = [p.id for p in old_passages]
+                if old_passage_ids:
+                    isolate_note = f"原件已替换为 v{next_version}，旧片段已隔离"
+                    conn.execute(
+                        sa.update(source_passages)
+                        .where(source_passages.c.id.in_(old_passage_ids))
+                        .values(has_conflict=True, conflict_note=isolate_note)
+                    )
+                    affected_qs = conn.execute(
+                        sa.select(review_questions)
+                        .where(
+                            sa.and_(
+                                review_questions.c.passage_id.in_(old_passage_ids),
+                                review_questions.c.user_id == user["id"],
+                                review_questions.c.status.in_(["approved", "pending_review"]),
+                            )
+                        )
+                        .with_for_update()
+                    ).fetchall()
+                    for q in affected_qs:
+                        conn.execute(
+                            sa.update(review_questions)
+                            .where(review_questions.c.id == q.id)
+                            .values(status="suspended", review_note=isolate_note, updated_at=now)
+                        )
+                        conn.execute(
+                            insert(review_audit_logs).values(
+                                id=new_audit_id(),
+                                question_id=q.id,
+                                user_id=user["id"],
+                                action="auto_suspend_doc_replace",
+                                from_status=q.status,
+                                to_status="suspended",
+                                note=isolate_note,
+                                created_at=now,
+                            )
+                        )
+                        suspended_count += 1
+
+                conn.execute(
+                    sa.update(source_documents)
+                    .where(source_documents.c.id == doc_id)
+                    .values(
+                        filename=clean_name,
+                        file_ext=ext,
+                        file_hash=file_hash,
+                        byte_size=len(data),
+                        storage_relpath=new_relpath,
+                        parser_version=PARSER_VERSION,
+                        parse_status=parsed["status"],
+                        parse_error=parsed["error"],
+                        passage_count=len(parsed["passages"]),
+                        version=next_version,
+                        updated_at=now,
+                    )
+                )
+
+                mark_conflict = parsed["status"] == "needs_review"
+                for item in parsed["passages"]:
+                    sid = new_passage_id()
+                    conn.execute(
+                        insert(source_passages).values(
+                            id=sid,
+                            user_id=user["id"],
+                            project_id=pid,
+                            document_id=doc_id,
+                            chapter_title=item["chapterTitle"],
+                            location=item["location"],
+                            content=item["content"],
+                            source_hash=content_hash(item["content"]),
+                            has_conflict=mark_conflict,
+                            conflict_note=parsed["error"] if mark_conflict else "",
+                            version=next_version,
+                            created_at=now,
+                        )
+                    )
+                    created_passages.append(_serialize_passage(_get_owned_passage(conn, user["id"], pid, sid)))
+
+                updated_doc = conn.execute(
+                    sa.select(source_documents).where(source_documents.c.id == doc_id)
+                ).first()
+        except sa.exc.IntegrityError as exc:
+            delete_private_blob(new_relpath)
+            raise HTTPException(409, "项目中已存在相同哈希的其他文件") from exc
+        except Exception:
+            delete_private_blob(new_relpath)
+            raise
+
+        if old_relpath and old_relpath != new_relpath:
+            delete_private_blob(old_relpath)
+        return {
+            "document": _serialize_document(updated_doc),
+            "passages": created_passages,
+            "suspendedCount": suspended_count,
+        }
+
+    @router.delete("/projects/{pid}/documents/{doc_id}")
+    def delete_document(pid: str, doc_id: str, user: dict = Depends(require_user)):
+        relpath = ""
+        removed_questions = 0
+        with engine.begin() as conn:
+            doc_row = conn.execute(
+                sa.select(source_documents)
+                .where(
+                    sa.and_(
+                        source_documents.c.id == doc_id,
+                        source_documents.c.project_id == pid,
+                        source_documents.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if doc_row is None:
+                raise HTTPException(404, "资料文件不存在")
+            relpath = doc_row.storage_relpath
+            passage_ids = [
+                r[0]
+                for r in conn.execute(
+                    sa.select(source_passages.c.id)
+                    .where(
+                        sa.and_(
+                            source_passages.c.document_id == doc_id,
+                            source_passages.c.user_id == user["id"],
+                        )
+                    )
+                    .with_for_update()
+                ).fetchall()
+            ]
+            if passage_ids:
+                qids = [
+                    r[0]
+                    for r in conn.execute(
+                        sa.select(review_questions.c.id).where(
+                            sa.and_(
+                                review_questions.c.passage_id.in_(passage_ids),
+                                review_questions.c.user_id == user["id"],
+                            )
+                        )
+                    ).fetchall()
+                ]
+                removed_questions = len(qids)
+                if qids:
+                    conn.execute(
+                        sa.delete(user_progress).where(
+                            sa.and_(
+                                user_progress.c.user_id == user["id"],
+                                user_progress.c.project_stable_id == pid,
+                                user_progress.c.question_stable_id.in_(qids),
+                            )
+                        )
+                    )
+            conn.execute(
+                sa.delete(source_documents).where(
+                    sa.and_(
+                        source_documents.c.id == doc_id,
+                        source_documents.c.project_id == pid,
+                        source_documents.c.user_id == user["id"],
+                    )
+                )
+            )
+        delete_private_blob(relpath)
+        return {"ok": True, "removedQuestions": removed_questions}
 
     @router.post("/projects/{pid}/passages", status_code=201)
     def create_passage(pid: str, body: CreatePassageRequest, user: dict = Depends(require_user)):
@@ -428,19 +868,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         now = now_utc()
         suspended_count = 0
         with engine.begin() as conn:
-            passage = conn.execute(
-                sa.select(source_passages)
-                .where(
-                    sa.and_(
-                        source_passages.c.id == sid,
-                        source_passages.c.project_id == pid,
-                        source_passages.c.user_id == user["id"],
-                    )
-                )
-                .with_for_update()
-            ).first()
-            if passage is None:
-                raise HTTPException(404, "原文片段不存在")
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, sid)
+            if not body.hasConflict and superseded:
+                raise HTTPException(400, "该原文片段来自已被替换的旧版原件，不可解除隔离")
             conn.execute(
                 sa.update(source_passages)
                 .where(
@@ -527,7 +957,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
     def extract_candidates(pid: str, sid: str, user: dict = Depends(require_user)):
         now = now_utc()
         with engine.begin() as conn:
-            passage = _get_owned_passage(conn, user["id"], pid, sid)
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, sid)
+            if superseded:
+                raise HTTPException(400, "旧版原件片段已隔离，不可继续抽取题目")
             candidates = extract_rule_candidates(
                 passage.content,
                 passage_has_conflict=bool(passage.has_conflict),
@@ -615,7 +1047,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         reason = body.reason.strip()
         now = now_utc()
         with engine.begin() as conn:
-            passage = _get_owned_passage(conn, user["id"], pid, body.passageId)
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, body.passageId)
+            if superseded:
+                raise HTTPException(400, "旧版原件片段已隔离，不可基于旧版创建题目")
             check = verify_cloze_evidence(
                 passage.content,
                 body.startOffset,
@@ -683,19 +1117,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             )
             if passage_id is None:
                 raise HTTPException(404, "审核题目不存在")
-            passage = conn.execute(
-                sa.select(source_passages)
-                .where(
-                    sa.and_(
-                        source_passages.c.id == passage_id,
-                        source_passages.c.project_id == pid,
-                        source_passages.c.user_id == user["id"],
-                    )
-                )
-                .with_for_update()
-            ).first()
-            if passage is None:
-                raise HTTPException(404, "原文片段不存在")
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, passage_id)
+            if superseded:
+                raise HTTPException(400, "旧版原件片段已隔离，不可修订旧版题目")
             q_row = conn.execute(
                 sa.select(review_questions)
                 .where(
@@ -783,19 +1207,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             )
             if passage_id is None:
                 raise HTTPException(404, "审核题目不存在")
-            passage = conn.execute(
-                sa.select(source_passages)
-                .where(
-                    sa.and_(
-                        source_passages.c.id == passage_id,
-                        source_passages.c.project_id == pid,
-                        source_passages.c.user_id == user["id"],
-                    )
-                )
-                .with_for_update()
-            ).first()
-            if passage is None:
-                raise HTTPException(404, "原文片段不存在")
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, passage_id)
             q_row = conn.execute(
                 sa.select(review_questions)
                 .where(
@@ -814,11 +1226,13 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             target_status = ALLOWED_TRANSITIONS.get((q_row.status, action))
             if target_status is None:
                 raise HTTPException(400, f"当前状态（{q_row.status}）不允许执行操作：{action}")
+            if superseded and action in {"approve", "submit", "reopen"}:
+                raise HTTPException(400, "原件已被新版本替换，旧版关联题目已隔离，不可重新开启或发布")
             check = verify_cloze_evidence(
                 passage.content,
                 q_row.start_offset,
                 q_row.end_offset,
-                passage_has_conflict=bool(passage.has_conflict),
+                passage_has_conflict=bool(passage.has_conflict) or superseded,
                 conflict_note=passage.conflict_note,
             )
             if action == "approve" and not check["publishable"]:

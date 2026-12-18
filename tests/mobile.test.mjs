@@ -179,6 +179,15 @@ test('移动版联调', async t => {
   await page.locator('input[name="newProjectTitle"]').fill('合成法规自测');
   await page.getByRole('button', { name: '新建项目' }).click();
   await page.getByText('已创建个人项目「合成法规自测」').waitFor();
+  // P3-3 资料上传解析端到端验证：上传合成 Markdown 并检查解析状态卡片与 320px/390px 布局
+  await page.getByLabel('上传学习资料文件').setInputFiles({
+    name: 'synthetic_guide.md',
+    mimeType: 'text/markdown',
+    buffer: Buffer.from('# 上传章节\n本测试资料用于验证【本地解析】链路。\n', 'utf-8'),
+  });
+  await page.getByText('synthetic_guide.md', { exact: true }).waitFor();
+  await page.getByText('解析成功').first().waitFor();
+  await fits();
   await page.locator('input[name="chapterTitle"]').fill('期限规则');
   await page.locator('textarea[name="passageContent"]').fill('😀普通申请应在收到通知后7日内提交。');
   await page.getByRole('button', { name: '保存原文片段' }).click();

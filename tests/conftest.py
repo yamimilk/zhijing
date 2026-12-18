@@ -9,7 +9,8 @@ from apps.api.main import create_app
 
 
 @pytest.fixture
-def engine():
+def engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZHIJING_UPLOAD_DIR", str(tmp_path / "uploads"))
     name = "test_" + uuid.uuid4().hex
     admin = engine_for()
     with admin.begin() as conn:
