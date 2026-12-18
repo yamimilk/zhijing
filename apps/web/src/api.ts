@@ -1,7 +1,6 @@
 import type {
   AnswerResponse,
   AuthSessionResponse,
-  ClaimDemoResponse,
   ProjectDetail,
   ProjectSummary,
   StarResponse,
@@ -21,6 +20,10 @@ export function isUnauthorizedError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 401
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError'
+}
+
 interface ErrorPayload {
   error?: unknown
 }
@@ -34,7 +37,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       headers.set('Content-Type', 'application/json')
     }
     response = await fetch(url, { credentials: 'same-origin', ...init, headers })
-  } catch {
+  } catch (err: unknown) {
+    if (isAbortError(err)) {
+      throw err
+    }
     throw new ApiError('网络连接失败，请检查服务是否启动后重试')
   }
 
@@ -73,8 +79,8 @@ export function getErrorMessage(err: unknown, fallback = '加载失败，请重�
   return fallback
 }
 
-export function fetchCurrentUser(): Promise<AuthSessionResponse> {
-  return requestJson<AuthSessionResponse>('/api/auth/me')
+export function fetchCurrentUser(signal?: AbortSignal): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/me', { signal })
 }
 
 export function registerAccount(payload: {
@@ -104,19 +110,17 @@ export function logoutAccount(): Promise<{ ok: boolean }> {
   })
 }
 
-export function claimLegacyDemo(): Promise<ClaimDemoResponse> {
-  return requestJson<ClaimDemoResponse>('/api/auth/claim-demo', {
-    method: 'POST',
-  })
+export function fetchProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+  return requestJson<ProjectSummary[]>('/api/projects', { signal })
 }
 
-export function fetchProjects(): Promise<ProjectSummary[]> {
-  return requestJson<ProjectSummary[]>('/api/projects')
-}
-
-export function fetchProjectDetail(projectId: string): Promise<ProjectDetail> {
+export function fetchProjectDetail(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectDetail> {
   return requestJson<ProjectDetail>(
     `/api/projects/${encodeURIComponent(projectId)}`,
+    { signal },
   )
 }
 

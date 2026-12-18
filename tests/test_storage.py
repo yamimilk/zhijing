@@ -6,7 +6,7 @@ from alembic.config import Config
 import pytest
 from fastapi.testclient import TestClient
 
-from apps.api.__main__ import import_records
+from apps.api.__main__ import claim_legacy_demo, import_records
 from apps.api.database import ROOT, upgrade
 from apps.api.main import create_app
 
@@ -50,7 +50,7 @@ def test_restart_and_import_for_user(engine, tmp_path):
         assert (state["wrong"], state["done"], state["star"]) == (0, 1, 2)
 
 
-def test_claim_legacy_demo_into_user_is_idempotent(engine, tmp_path, make_client):
+def test_claim_legacy_demo_exclusive_to_first_owner_and_no_http_endpoint(engine, tmp_path, make_client):
     path = tmp_path / "legacy_demo.sqlite"
     with closing(sqlite3.connect(path)) as db:
         db.execute("CREATE TABLE progress(project,question,correct,star)")
@@ -61,12 +61,20 @@ def test_claim_legacy_demo_into_user_is_idempotent(engine, tmp_path, make_client
     assert import_records(engine, path) == 2
     alice = make_client("alice_claim", "password123")
     bob = make_client("bob_claim", "password123")
-    assert alice.get("/api/auth/me").json()["hasLegacyDemo"] is True
+    alice_id = alice.get("/api/auth/me").json()["user"]["id"]
+    bob_id = bob.get("/api/auth/me").json()["user"]["id"]
 
-    claim1 = alice.post("/api/auth/claim-demo")
-    assert claim1.status_code == 200
-    assert claim1.json() == {"imported": 2}
-    assert alice.post("/api/auth/claim-demo").json() == {"imported": 0}
+    # Arbitrary web users cannot claim legacy demo via HTTP
+    assert alice.post("/api/auth/claim-demo").status_code == 404
+    assert bob.post("/api/auth/claim-demo").status_code == 404
+
+    # Local operator claims demo-v1 exclusively for Alice (idempotent for Alice)
+    assert claim_legacy_demo(engine, alice_id) == 2
+    assert claim_legacy_demo(engine, alice_id) == 0
+
+    # A second user attempting to claim the same legacy progress is rejected
+    with pytest.raises(ValueError):
+        claim_legacy_demo(engine, bob_id)
 
     alice_p0 = alice.get("/api/projects").json()[0]
     bob_p0 = bob.get("/api/projects").json()[0]

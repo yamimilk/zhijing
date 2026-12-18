@@ -1,9 +1,13 @@
+from copy import deepcopy
 from datetime import timedelta
 import pytest
 import sqlalchemy as sa
+from fastapi.testclient import TestClient
 
 from apps.api.auth import now_utc
+from apps.api.catalog import PROJECTS
 from apps.api.database import sessions, user_progress
+from apps.api.main import create_app
 
 ANSWER_URL = "/api/projects/p0/questions/p0c0q0/answer"
 STAR_URL = "/api/projects/p0/questions/p0c0q0/star"
@@ -159,7 +163,7 @@ def test_unauthenticated_access_returns_401(anon_client):
     _assert_error(anon_client.get("/api/projects/p0"), 401)
     _assert_error(anon_client.post(ANSWER_URL, json={"answer": ""}), 401)
     _assert_error(anon_client.put(STAR_URL, json={"star": True}), 401)
-    _assert_error(anon_client.post("/api/auth/claim-demo"), 401)
+    assert anon_client.post("/api/auth/claim-demo").status_code == 404
 
 
 def test_register_login_logout_and_validation(make_client):
@@ -242,10 +246,91 @@ def test_multi_user_isolation_and_stable_id_persistence(engine, make_client):
     with engine.connect() as conn:
         stored = conn.execute(
             sa.select(user_progress.c.question_stable_id, user_progress.c.question_version)
-            .where(user_progress.c.question_id == "p0c0q0")
+            .where(user_progress.c.question_stable_id == expected_stable_id)
         ).fetchall()
     assert len(stored) == 2
     assert all(row.question_stable_id == expected_stable_id and row.question_version == 1 for row in stored)
+
+
+def test_stable_id_survives_reorder_insert_and_version_bump(engine):
+    with TestClient(create_app(engine)) as client:
+        assert client.post(
+            "/api/auth/register", json={"username": "stable_u", "password": "password123"}
+        ).status_code == 201
+        orig_detail = client.get("/api/projects/p0").json()
+        q0_stable = orig_detail["questions"][0]["stableId"]
+        q1_stable = orig_detail["questions"][1]["stableId"]
+
+        # Answer q0 wrong and star it; leave q1 untouched
+        resp = client.post(ANSWER_URL, json={"answer": "错误答案"})
+        assert resp.status_code == 200
+        assert client.put(STAR_URL, json={"star": True}).status_code == 200
+
+    # 1) Reorder q0 and q1 AND insert a brand-new question at index 0 (positional IDs shift!)
+    mutated = deepcopy(PROJECTS)
+    orig_qs = list(mutated["p0"]["questions"].values())
+    inserted_q = {
+        "id": "p0c0q0",
+        "stableId": "qst_inserted_00000001",
+        "version": 1,
+        "chapterId": "p0c0",
+        "before": "新增题目：",
+        "after": "。",
+        "answer": "新答案",
+        "source": "新增题目：新答案。",
+        "location": "演示讲义 · 新增 · 第 0 段",
+    }
+    swapped = [inserted_q, orig_qs[1], orig_qs[0], *orig_qs[2:]]
+    new_questions = {}
+    for idx, item in enumerate(swapped):
+        pos_id = f"p0c0q{idx}" if idx < 4 else item["id"]
+        item = {**item, "id": pos_id}
+        new_questions[pos_id] = item
+    mutated["p0"]["questions"] = new_questions
+
+    with TestClient(create_app(engine, catalog=mutated)) as client:
+        assert client.post(
+            "/api/auth/login", json={"username": "stable_u", "password": "password123"}
+        ).status_code == 200
+        after = client.get("/api/projects/p0").json()["questions"]
+        by_stable = {q["stableId"]: q for q in after}
+
+        # Inserted question at p0c0q0 has clean progress
+        assert by_stable["qst_inserted_00000001"]["id"] == "p0c0q0"
+        assert (
+            by_stable["qst_inserted_00000001"]["done"],
+            by_stable["qst_inserted_00000001"]["wrong"],
+            by_stable["qst_inserted_00000001"]["star"],
+        ) == (False, False, False)
+
+        # Original q1 now at p0c0q1 stays untouched
+        assert by_stable[q1_stable]["id"] == "p0c0q1"
+        assert (by_stable[q1_stable]["done"], by_stable[q1_stable]["wrong"], by_stable[q1_stable]["star"]) == (False, False, False)
+
+        # Original q0 shifted to p0c0q2 retains exact progress & star!
+        assert by_stable[q0_stable]["id"] == "p0c0q2"
+        assert (by_stable[q0_stable]["done"], by_stable[q0_stable]["wrong"], by_stable[q0_stable]["star"]) == (True, True, True)
+
+    # 2) Version bump on original q0 (v1 -> v2): star preserved, done/wrong reset until re-answered
+    v2_catalog = deepcopy(mutated)
+    v2_catalog["p0"]["questions"]["p0c0q2"]["version"] = 2
+    with TestClient(create_app(engine, catalog=v2_catalog)) as client:
+        assert client.post(
+            "/api/auth/login", json={"username": "stable_u", "password": "password123"}
+        ).status_code == 200
+        q0_v2 = next(q for q in client.get("/api/projects/p0").json()["questions"] if q["stableId"] == q0_stable)
+        assert q0_v2["version"] == 2
+        assert (q0_v2["done"], q0_v2["wrong"], q0_v2["star"]) == (False, False, True)
+
+        # Re-answering v2 correctly updates stored question_version to 2 and marks done
+        correct_ans = v2_catalog["p0"]["questions"]["p0c0q2"]["answer"]
+        ans = client.post("/api/projects/p0/questions/p0c0q2/answer", json={"answer": correct_ans})
+        assert ans.status_code == 200
+        assert ans.json()["correct"] is True
+        assert ans.json()["version"] == 2
+
+        q0_v2_after = next(q for q in client.get("/api/projects/p0").json()["questions"] if q["stableId"] == q0_stable)
+        assert (q0_v2_after["done"], q0_v2_after["wrong"], q0_v2_after["star"]) == (True, False, True)
 
 
 def test_expired_session_rejected_and_cleaned(engine, make_client):

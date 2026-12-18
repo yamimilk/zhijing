@@ -72,7 +72,19 @@ test('移动版联调', async t => {
     assert.match(summary, title === '咖啡入门' ? /错题\s*0.*收藏\s*0/s : /错题\s*1.*收藏\s*1/s);
   }
 
-  // 退出并注册第二个账号，验证跨账号进度完全隔离
+  // 退出失败（B4）：网络失败时提示会话可能仍有效，刷新后仍保持原账号登录
+  await page.route('**/api/auth/logout', route => route.abort('failed'));
+  await page.getByLabel('账号与会话').click();
+  await page.getByRole('menuitem', { name: '退出登录' }).click();
+  await page.getByText(/退出登录失败，当前会话可能仍然有效/).waitFor();
+  await page.getByRole('button', { name: '重试退出' }).waitFor();
+  await page.unroute('**/api/auth/logout');
+  await page.reload();
+  await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
+  const stillAliceSummary = await page.locator('.hero-banner').innerText();
+  assert.match(stillAliceSummary, /错题\s*1.*收藏\s*1/s);
+
+  // 正常退出并注册第二个账号，验证跨账号进度完全隔离
   await page.getByLabel('账号与会话').click();
   await page.getByRole('menuitem', { name: '退出登录' }).click();
   await page.getByText('独立账号，进度隔离').waitFor();
@@ -86,6 +98,66 @@ test('移动版联调', async t => {
   await fits();
   const bobSummary = await page.locator('.hero-banner').innerText();
   assert.match(bobSummary, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
+
+  // 练习中会话过期（B3）：提交答案收到 401 后优雅回退登录页并可重新登录
+  await click('继续练习');
+  await page.route('**/answer', route =>
+    route.fulfill({
+      status: 401,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: '登录状态已过期，请重新登录' }),
+    }),
+  );
+  await page.locator('input').first().fill('持久性');
+  await click('提交答案');
+  await page.getByText('登录状态已过期，请重新登录').waitFor();
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await page.unroute('**/answer');
+
+  // 跨账号切换迟到响应 / 旧 401 竞态防护（B3）
+  let releaseStaleProjects;
+  const staleProjectsBlocked = new Promise(resolve => {
+    releaseStaleProjects = resolve;
+  });
+  let interceptedAlice = false;
+  await page.route('**/api/projects', async route => {
+    if (!interceptedAlice) {
+      interceptedAlice = true;
+      await staleProjectsBlocked;
+      try {
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: '旧会话已失效' }),
+        });
+      } catch {
+        // Request was already aborted by AbortController on account switch
+      }
+      return;
+    }
+    await route.continue();
+  });
+
+  // 登录甲账号触发被挂起的 /api/projects，在返回前退出甲并登录乙
+  await page.locator('input[name="username"]').fill('mobile_alice');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.getByRole('button', { name: '登录' }).click();
+  await page.getByLabel('账号与会话').waitFor();
+  await page.getByLabel('账号与会话').click();
+  await page.getByRole('menuitem', { name: '退出登录' }).click();
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await page.locator('input[name="username"]').fill('mobile_bob');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.getByRole('button', { name: '登录' }).click();
+  await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
+
+  // 释放甲账号的迟到 401 响应，乙账号应不受影响且保持自身 0 进度
+  releaseStaleProjects();
+  await page.waitForTimeout(150);
+  await page.unroute('**/api/projects');
+  await page.locator('.account-name').getByText('乙同学').waitFor();
+  const bobAfterStale = await page.locator('.hero-banner').innerText();
+  assert.match(bobAfterStale, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
 
   assert.deepEqual(errors, []);
 });

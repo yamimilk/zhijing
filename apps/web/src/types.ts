@@ -6,11 +6,6 @@ export interface UserInfo {
 
 export interface AuthSessionResponse {
   user: UserInfo
-  hasLegacyDemo: boolean
-}
-
-export interface ClaimDemoResponse {
-  imported: number
 }
 
 export interface ProjectSummary {

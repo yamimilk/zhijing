@@ -22,7 +22,7 @@ from .auth import (
     verify_password,
 )
 from .catalog import PROJECTS
-from .database import PROFILE, progress, sessions, user_progress, users
+from .database import sessions, user_progress, users
 
 
 class Answer(BaseModel):
@@ -44,13 +44,6 @@ class LoginRequest(BaseModel):
     password: StrictStr
 
 
-def question(pid, qid):
-    q = PROJECTS.get(pid, {}).get("questions", {}).get(qid)
-    if q is None:
-        raise HTTPException(404, "题目不存在")
-    return q
-
-
 def _user_payload(row) -> dict:
     return {
         "id": row.id,
@@ -59,8 +52,15 @@ def _user_payload(row) -> dict:
     }
 
 
-def create_app(engine):
+def create_app(engine, catalog=None):
+    project_catalog = PROJECTS if catalog is None else catalog
     app = FastAPI(title="知径", version="0.3.0")
+
+    def question(pid, qid):
+        q = project_catalog.get(pid, {}).get("questions", {}).get(qid)
+        if q is None:
+            raise HTTPException(404, "题目不存在")
+        return q
 
     @app.exception_handler(StarletteError)
     async def error(request, exc):
@@ -81,31 +81,24 @@ def create_app(engine):
     async def unavailable(request, exc):
         return JSONResponse({"error": "数据库暂不可用，请重试"}, status_code=503)
 
-    def has_legacy_demo() -> bool:
-        query = sa.select(sa.literal(1)).select_from(progress).where(progress.c.profile == PROFILE).limit(1)
-        with engine.connect() as conn:
-            return conn.scalar(query) is not None
-
-    def issue_session(response: Response, user_id: str, old_token: str | None = None) -> None:
+    def _create_session_row(conn, user_id: str, old_token: str | None = None) -> str:
         raw_token, hashed = new_session_token()
         now = now_utc()
         expires = now + SESSION_TTL
-        with engine.begin() as conn:
-            if old_token:
-                conn.execute(sa.delete(sessions).where(sessions.c.token_hash == hash_token(old_token)))
-            conn.execute(
-                sa.delete(sessions).where(
-                    sa.and_(sessions.c.user_id == user_id, sessions.c.expires_at <= now)
-                )
+        if old_token:
+            conn.execute(sa.delete(sessions).where(sessions.c.token_hash == hash_token(old_token)))
+        conn.execute(sa.delete(sessions).where(sessions.c.expires_at <= now))
+        conn.execute(
+            insert(sessions).values(
+                token_hash=hashed,
+                user_id=user_id,
+                created_at=now,
+                expires_at=expires,
             )
-            conn.execute(
-                insert(sessions).values(
-                    token_hash=hashed,
-                    user_id=user_id,
-                    created_at=now,
-                    expires_at=expires,
-                )
-            )
+        )
+        return raw_token
+
+    def _set_session_cookie(response: Response, raw_token: str) -> None:
         response.set_cookie(
             key=SESSION_COOKIE,
             value=raw_token,
@@ -137,41 +130,47 @@ def create_app(engine):
             raise HTTPException(401, "登录状态已过期，请重新登录")
         return _user_payload(row)
 
-    def write(user_id: str, pid: str, qid: str, **changes):
-        q = PROJECTS[pid]["questions"][qid]
+    def write(user_id: str, pid: str, qid: str, *, set_answer: bool = False, correct=None, star=None):
+        p = project_catalog[pid]
+        q = p["questions"][qid]
         now = now_utc()
-        stmt = insert(user_progress).values(
+        values = dict(
             user_id=user_id,
-            project_id=pid,
-            question_id=qid,
+            project_stable_id=p["stableId"],
             question_stable_id=q["stableId"],
             question_version=q["version"],
             updated_at=now,
-            **changes,
         )
+        updates = dict(updated_at=now)
+        if set_answer:
+            values["correct"] = correct
+            updates["correct"] = correct
+            updates["question_version"] = q["version"]
+        if star is not None:
+            values["star"] = star
+            updates["star"] = star
+        stmt = insert(user_progress).values(**values)
         with engine.begin() as conn:
             conn.execute(
                 stmt.on_conflict_do_update(
-                    index_elements=["user_id", "project_id", "question_id"],
-                    set_={
-                        "question_stable_id": q["stableId"],
-                        "question_version": q["version"],
-                        "updated_at": now,
-                        **changes,
-                    },
+                    index_elements=["user_id", "project_stable_id", "question_stable_id"],
+                    set_=updates,
                 )
             )
 
-    def state(user_id: str, pid=None):
+    def state(user_id: str, project_stable_id: str | None = None):
         query = sa.select(user_progress).where(user_progress.c.user_id == user_id)
-        if pid is not None:
-            query = query.where(user_progress.c.project_id == pid)
+        if project_stable_id is not None:
+            query = query.where(user_progress.c.project_stable_id == project_stable_id)
         with engine.connect() as conn:
-            return {(row.project_id, row.question_id): row for row in conn.execute(query)}
+            return {(row.project_stable_id, row.question_stable_id): row for row in conn.execute(query)}
 
     def rows(pid, records):
-        for key, q in PROJECTS[pid]["questions"].items():
-            record = records.get((pid, key))
+        p = project_catalog[pid]
+        p_stable = p["stableId"]
+        for key, q in p["questions"].items():
+            record = records.get((p_stable, q["stableId"]))
+            same_version = record is not None and record.question_version == q["version"]
             yield dict(
                 id=key,
                 stableId=q["stableId"],
@@ -179,8 +178,8 @@ def create_app(engine):
                 chapterId=q["chapterId"],
                 before=q["before"],
                 after=q["after"],
-                done=record is not None and record.correct is not None,
-                wrong=record is not None and record.correct is False,
+                done=same_version and record.correct is not None,
+                wrong=same_version and record.correct is False,
                 star=record is not None and record.star,
             )
 
@@ -206,13 +205,13 @@ def create_app(engine):
                         created_at=now_utc(),
                     )
                 )
+                raw_token = _create_session_row(conn, uid, old_token=request.cookies.get(SESSION_COOKIE))
         except sa.exc.IntegrityError as exc:
             raise HTTPException(409, "用户名已被注册") from exc
 
-        issue_session(response, uid, old_token=request.cookies.get(SESSION_COOKIE))
+        _set_session_cookie(response, raw_token)
         return {
             "user": {"id": uid, "username": username, "displayName": display_name},
-            "hasLegacyDemo": has_legacy_demo(),
         }
 
     @app.post("/api/auth/login")
@@ -230,10 +229,11 @@ def create_app(engine):
         if not verify_password(body.password, row.password_hash):
             raise HTTPException(401, "用户名或密码错误")
 
-        issue_session(response, row.id, old_token=request.cookies.get(SESSION_COOKIE))
+        with engine.begin() as conn:
+            raw_token = _create_session_row(conn, row.id, old_token=request.cookies.get(SESSION_COOKIE))
+        _set_session_cookie(response, raw_token)
         return {
             "user": _user_payload(row),
-            "hasLegacyDemo": has_legacy_demo(),
         }
 
     @app.post("/api/auth/logout")
@@ -247,45 +247,13 @@ def create_app(engine):
 
     @app.get("/api/auth/me")
     def me(user: dict = Depends(require_user)):
-        return {"user": user, "hasLegacyDemo": has_legacy_demo()}
-
-    @app.post("/api/auth/claim-demo")
-    def claim_demo(user: dict = Depends(require_user)):
-        with engine.connect() as conn:
-            legacy_rows = conn.execute(
-                sa.select(
-                    progress.c.project,
-                    progress.c.question,
-                    progress.c.correct,
-                    progress.c.star,
-                ).where(progress.c.profile == PROFILE)
-            ).fetchall()
-        imported = 0
-        now = now_utc()
-        with engine.begin() as conn:
-            for pid, qid, correct, star in legacy_rows:
-                q = PROJECTS.get(pid, {}).get("questions", {}).get(qid)
-                if q is None:
-                    continue
-                stmt = insert(user_progress).values(
-                    user_id=user["id"],
-                    project_id=pid,
-                    question_id=qid,
-                    question_stable_id=q["stableId"],
-                    question_version=q["version"],
-                    correct=correct,
-                    star=bool(star),
-                    updated_at=now,
-                )
-                inserted = conn.scalar(stmt.on_conflict_do_nothing().returning(user_progress.c.question_id))
-                imported += int(inserted is not None)
-        return {"imported": imported}
+        return {"user": user}
 
     @app.get("/api/projects")
     def projects(user: dict = Depends(require_user)):
         records = state(user["id"])
         result = []
-        for pid, p in PROJECTS.items():
+        for pid, p in project_catalog.items():
             items = list(rows(pid, records))
             counts = {k: sum(q[k] for q in items) for k in ("done", "wrong", "star")}
             result.append(
@@ -302,23 +270,23 @@ def create_app(engine):
 
     @app.get("/api/projects/{pid}")
     def detail(pid: str, user: dict = Depends(require_user)):
-        if pid not in PROJECTS:
+        if pid not in project_catalog:
             raise HTTPException(404, "项目不存在")
-        p = PROJECTS[pid]
+        p = project_catalog[pid]
         return {
             "id": p["id"],
             "stableId": p["stableId"],
             "version": p["version"],
             "title": p["title"],
             "chapters": p["chapters"],
-            "questions": list(rows(pid, state(user["id"], pid))),
+            "questions": list(rows(pid, state(user["id"], p["stableId"]))),
         }
 
     @app.post("/api/projects/{pid}/questions/{qid}/answer")
     def answer(pid: str, qid: str, body: Answer, user: dict = Depends(require_user)):
         q = question(pid, qid)
         correct = body.answer.strip() == q["answer"]
-        write(user["id"], pid, qid, correct=correct)
+        write(user["id"], pid, qid, set_answer=True, correct=correct)
         return dict(
             correct=correct,
             answer=q["answer"],

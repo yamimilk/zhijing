@@ -8,7 +8,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Download,
   Layers,
   Library,
   LogOut,
@@ -20,11 +19,11 @@ import {
   User,
 } from '@lucide/vue'
 import {
-  claimLegacyDemo,
   fetchCurrentUser,
   fetchProjectDetail,
   fetchProjects,
   getErrorMessage,
+  isAbortError,
   isUnauthorizedError,
   logoutAccount,
   updateQuestionStar,
@@ -45,13 +44,11 @@ import type {
 } from './types'
 
 const currentUser = ref<UserInfo | null>(null)
-const hasLegacyDemo = ref<boolean>(false)
 const checkingAuth = ref<boolean>(true)
 const authNotice = ref<string | null>(null)
 const accountMenuOpen = ref<boolean>(false)
 const loggingOut = ref<boolean>(false)
-const claimingDemo = ref<boolean>(false)
-const actionNotice = ref<string | null>(null)
+const pendingLogoutRetry = ref<boolean>(false)
 
 const projects = ref<ProjectSummary[]>([])
 const loadingProjects = ref<boolean>(false)
@@ -80,14 +77,15 @@ const submittingAnswer = ref<boolean>(false)
 const actionError = ref<string | null>(null)
 const pendingStarRetry = ref<{ questionId: string; targetStar: boolean } | null>(null)
 
+let authSessionSeq = 0
 let detailRequestSeq = 0
+let sessionAbortController: AbortController | null = null
 
 const isMutationPending = computed<boolean>(
   () =>
     Boolean(starringQuestionId.value) ||
     submittingAnswer.value ||
-    loggingOut.value ||
-    claimingDemo.value,
+    loggingOut.value,
 )
 
 const currentProjectSummary = computed<ProjectSummary | undefined>(() =>
@@ -228,9 +226,12 @@ function syncProjectSummaryFromDetail(): void {
 }
 
 function resetAuthenticatedState(notice: string | null = null): void {
+  authSessionSeq += 1
   detailRequestSeq += 1
+  sessionAbortController?.abort()
+  sessionAbortController = null
+  checkingAuth.value = false
   currentUser.value = null
-  hasLegacyDemo.value = false
   accountMenuOpen.value = false
   projectMenuOpen.value = false
   projects.value = []
@@ -248,39 +249,55 @@ function resetAuthenticatedState(notice: string | null = null): void {
   reviewFilter.value = 'wrong'
   starringQuestionId.value = null
   submittingAnswer.value = false
+  pendingLogoutRetry.value = false
   actionError.value = null
-  actionNotice.value = null
   pendingStarRetry.value = null
   authNotice.value = notice
 }
 
-function handleUnauthorized(message = '登录状态已失效，请重新登录'): void {
+function handleUnauthorized(
+  message = '登录状态已失效，请重新登录',
+  expectedSessionSeq?: number,
+): void {
+  if (
+    expectedSessionSeq !== undefined &&
+    expectedSessionSeq !== authSessionSeq
+  ) {
+    return
+  }
   resetAuthenticatedState(message)
 }
 
 async function handleAuthenticated(session: AuthSessionResponse): Promise<void> {
   resetAuthenticatedState(null)
+  sessionAbortController = new AbortController()
   currentUser.value = session.user
-  hasLegacyDemo.value = session.hasLegacyDemo
   await loadInitial()
 }
 
 async function checkInitialAuth(): Promise<void> {
   checkingAuth.value = true
+  const sessionSeq = ++authSessionSeq
+  sessionAbortController?.abort()
+  const controller = new AbortController()
+  sessionAbortController = controller
   try {
-    const session = await fetchCurrentUser()
+    const session = await fetchCurrentUser(controller.signal)
+    if (sessionSeq !== authSessionSeq) return
     currentUser.value = session.user
-    hasLegacyDemo.value = session.hasLegacyDemo
     authNotice.value = null
     await loadInitial()
   } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
     if (isUnauthorizedError(err)) {
       resetAuthenticatedState(null)
     } else {
       resetAuthenticatedState(getErrorMessage(err, '无法连接服务端，请稍后重试'))
     }
   } finally {
-    checkingAuth.value = false
+    if (sessionSeq === authSessionSeq) {
+      checkingAuth.value = false
+    }
   }
 }
 
@@ -292,64 +309,56 @@ function toggleAccountMenu(): void {
 
 async function handleLogout(): Promise<void> {
   if (isMutationPending.value) return
+  const sessionSeq = authSessionSeq
   loggingOut.value = true
   accountMenuOpen.value = false
+  actionError.value = null
+  pendingStarRetry.value = null
+  pendingLogoutRetry.value = false
   try {
     await logoutAccount()
-  } catch {
-    // Even if network fails, clear client state so user can re-authenticate
-  } finally {
-    loggingOut.value = false
+    if (sessionSeq !== authSessionSeq) return
     resetAuthenticatedState('已退出登录')
-  }
-}
-
-async function handleClaimDemo(): Promise<void> {
-  if (isMutationPending.value) return
-  claimingDemo.value = true
-  accountMenuOpen.value = false
-  actionError.value = null
-  actionNotice.value = null
-  try {
-    const res = await claimLegacyDemo()
-    actionNotice.value =
-      res.imported > 0
-        ? `已导入 ${res.imported} 条本机旧演示进度`
-        : '本机旧演示进度已存在或无需导入'
-    await loadInitial()
   } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq) return
     if (isUnauthorizedError(err)) {
-      handleUnauthorized(getErrorMessage(err))
+      resetAuthenticatedState('登录状态已失效，请重新登录')
       return
     }
-    actionError.value = getErrorMessage(err, '导入旧进度失败，请重试')
+    actionError.value = `退出登录失败，当前会话可能仍然有效：${getErrorMessage(err, '请检查网络后重试')}`
+    pendingLogoutRetry.value = true
   } finally {
-    claimingDemo.value = false
+    loggingOut.value = false
   }
 }
 
 async function loadProjectDetail(projectId: string): Promise<void> {
+  const sessionSeq = authSessionSeq
   const seq = ++detailRequestSeq
+  const signal = sessionAbortController?.signal
   loadingDetail.value = true
   detailError.value = null
   actionError.value = null
   pendingStarRetry.value = null
+  pendingLogoutRetry.value = false
 
   try {
-    const detail = await fetchProjectDetail(projectId)
-    if (seq !== detailRequestSeq) return
+    const detail = await fetchProjectDetail(projectId, signal)
+    if (sessionSeq !== authSessionSeq || seq !== detailRequestSeq) return
     projectDetail.value = detail
     syncProjectSummaryFromDetail()
   } catch (err: unknown) {
-    if (seq !== detailRequestSeq) return
+    if (sessionSeq !== authSessionSeq || seq !== detailRequestSeq || isAbortError(err)) {
+      return
+    }
     if (isUnauthorizedError(err)) {
-      handleUnauthorized(getErrorMessage(err))
+      handleUnauthorized(getErrorMessage(err), sessionSeq)
       return
     }
     projectDetail.value = null
     detailError.value = getErrorMessage(err, '项目题目加载失败，请重试')
   } finally {
-    if (seq === detailRequestSeq) {
+    if (sessionSeq === authSessionSeq && seq === detailRequestSeq) {
       loadingDetail.value = false
     }
   }
@@ -357,12 +366,15 @@ async function loadProjectDetail(projectId: string): Promise<void> {
 
 async function loadInitial(): Promise<void> {
   if (!currentUser.value) return
+  const sessionSeq = authSessionSeq
+  const signal = sessionAbortController?.signal
   loadingProjects.value = true
   projectsError.value = null
   detailError.value = null
 
   try {
-    const list = await fetchProjects()
+    const list = await fetchProjects(signal)
+    if (sessionSeq !== authSessionSeq) return
     projects.value = list
     const first = list[0]
     if (first) {
@@ -378,13 +390,16 @@ async function loadInitial(): Promise<void> {
       projectDetail.value = null
     }
   } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
     if (isUnauthorizedError(err)) {
-      handleUnauthorized(getErrorMessage(err))
+      handleUnauthorized(getErrorMessage(err), sessionSeq)
       return
     }
     projectsError.value = getErrorMessage(err, '项目列表加载失败，请重试')
   } finally {
-    loadingProjects.value = false
+    if (sessionSeq === authSessionSeq) {
+      loadingProjects.value = false
+    }
   }
 }
 
@@ -560,6 +575,7 @@ async function applyStarToggle(
   const target = detail.questions.find((q) => q.id === questionId)
   if (!target) return
 
+  const requestSessionSeq = authSessionSeq
   const requestProjectId = detail.id
   const requestDetailSeq = detailRequestSeq
 
@@ -567,10 +583,12 @@ async function applyStarToggle(
   projectMenuOpen.value = false
   actionError.value = null
   pendingStarRetry.value = null
+  pendingLogoutRetry.value = false
 
   try {
     const result = await updateQuestionStar(requestProjectId, questionId, targetStar)
     if (
+      requestSessionSeq !== authSessionSeq ||
       requestDetailSeq !== detailRequestSeq ||
       projectDetail.value?.id !== requestProjectId
     ) {
@@ -584,19 +602,22 @@ async function applyStarToggle(
     syncProjectSummaryFromDetail()
   } catch (err: unknown) {
     if (
+      requestSessionSeq !== authSessionSeq ||
       requestDetailSeq !== detailRequestSeq ||
       projectDetail.value?.id !== requestProjectId
     ) {
       return
     }
     if (isUnauthorizedError(err)) {
-      handleUnauthorized(getErrorMessage(err))
+      handleUnauthorized(getErrorMessage(err), requestSessionSeq)
       return
     }
     actionError.value = getErrorMessage(err, '收藏状态更新失败，请重试')
     pendingStarRetry.value = { questionId, targetStar }
   } finally {
-    starringQuestionId.value = null
+    if (requestSessionSeq === authSessionSeq) {
+      starringQuestionId.value = null
+    }
   }
 }
 
@@ -745,17 +766,6 @@ onMounted(() => {
               <div class="account-menu-sub">@{{ currentUser.username }}</div>
             </div>
             <button
-              v-if="hasLegacyDemo"
-              type="button"
-              role="menuitem"
-              class="account-menu-item"
-              :disabled="isMutationPending"
-              @click="handleClaimDemo"
-            >
-              <Download :size="15" />
-              <span>导入本机旧演示进度</span>
-            </button>
-            <button
               type="button"
               role="menuitem"
               class="account-menu-item danger"
@@ -793,24 +803,21 @@ onMounted(() => {
 
       <!-- Authenticated workspace -->
       <template v-else>
-        <!-- Action notice toast -->
-        <div v-if="actionNotice" class="inline-notice" role="status">
-          <span>{{ actionNotice }}</span>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            @click="actionNotice = null"
-          >
-            关闭
-          </button>
-        </div>
-
-        <!-- Star/action error toast -->
+        <!-- Star/logout error toast -->
         <div v-if="actionError" class="inline-error" role="alert">
           <span>{{ actionError }}</span>
           <div style="display: flex; gap: 6px; flex-shrink: 0">
             <button
-              v-if="pendingStarRetry"
+              v-if="pendingLogoutRetry"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="isMutationPending"
+              @click="handleLogout"
+            >
+              重试退出
+            </button>
+            <button
+              v-else-if="pendingStarRetry"
               type="button"
               class="btn btn-secondary btn-sm"
               @click="retryPendingStar"
@@ -820,7 +827,7 @@ onMounted(() => {
             <button
               type="button"
               class="btn btn-ghost btn-sm"
-              @click="actionError = null"
+              @click="actionError = null; pendingLogoutRetry = false"
             >
               关闭
             </button>
@@ -893,6 +900,7 @@ onMounted(() => {
         <!-- Active Practice Session -->
         <PracticeView
           v-else-if="activeSession"
+          :key="currentUser.id"
           :project-id="projectDetail.id"
           :session="activeSession"
           :questions-by-id="questionsById"
