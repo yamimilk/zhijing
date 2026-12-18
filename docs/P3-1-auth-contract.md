@@ -16,13 +16,13 @@
 安全与隔离约束：
 - `username` 归一化为小写并去首尾空格，须匹配 `^[a-z0-9][a-z0-9_-]{2,31}$`。
 - `password` 为严格字符串，长度 6–128 位，采用标准库 `hashlib.scrypt` 加随机 16 字节盐存储。
-- 未登录、伪造或过期 Cookie 访问 `/api/auth/me` 及所有 `/api/projects*` 均返回 `401`。
+- 未登录、伪造或过期 Cookie 访问 `/api/auth/me` 及所有 `/api/projects*` 均返回 `401`（服务端清理数据库中已过期的会话记录，但**不在 401 响应中下发删除 Cookie 的 `Set-Cookie`**，避免跨账号切换时迟到的旧 401 误删新账号 Cookie；Cookie 删除仅由 `POST /api/auth/logout` 执行）。
 - **历史 `demo-v1` 进度不通过 HTTP 向普通注册用户开放认领**（`POST /api/auth/claim-demo` 不存在），仅支持本机管理员通过 CLI 显式归属给唯一指定账号。
 - 前端退出登录在服务端未确认成功前不会伪报“已退出登录”，网络失败时提示当前会话可能仍然有效并提供重试；跨账号切换通过递增 `authSessionSeq` + `AbortController` 丢弃并取消旧会话的迟到响应与旧 401。
 
 ## 2. 受保护练习接口、稳定 ID 与版本继承规则
 
-`user_progress` 以 `(user_id, project_stable_id, question_stable_id)` 为复合主键和 UPSERT 唯一约束，完全脱离目录位置编号（`p0c0q0` 等）：
+`apps/api/demo.json` 为每个项目（`prj_*`）、章节（`chp_*`）与题目（`qst_*`）显式声明独立于可编辑文本和目录顺序的持久 `stableId` 与 `version`；`user_progress` 以 `(user_id, project_stable_id, question_stable_id)` 为复合主键和 UPSERT 唯一约束：
 
 - **目录重排 / 插入新题**：只要题目的 `stableId` 与 `version` 不变，原有 `done` / `wrong` / `star` 精确跟随原题，不会串题或丢失。
 - **题目内容版本升级（`question_version != q.version`）**：

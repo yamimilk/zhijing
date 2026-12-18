@@ -114,7 +114,14 @@ test('移动版联调', async t => {
   await page.getByText('独立账号，进度隔离').waitFor();
   await page.unroute('**/answer');
 
-  // 跨账号切换迟到响应 / 旧 401 竞态防护（B3）
+  // 跨账号切换迟到真实 401 响应与 Cookie 隔离防护（B3）
+  const stale401 = await fetch(`${process.env.TEST_API}/api/projects`, {
+    headers: { cookie: 'zhijing_session=expired_alice_token' },
+  });
+  assert.equal(stale401.status, 401);
+  assert.equal(stale401.headers.get('set-cookie'), null, '普通 401 不得下发删除 Cookie 响应头');
+  const stale401Body = await stale401.text();
+
   let releaseStaleProjects;
   const staleProjectsBlocked = new Promise(resolve => {
     releaseStaleProjects = resolve;
@@ -126,9 +133,9 @@ test('移动版联调', async t => {
       await staleProjectsBlocked;
       try {
         await route.fulfill({
-          status: 401,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: '旧会话已失效' }),
+          status: stale401.status,
+          headers: Object.fromEntries(stale401.headers.entries()),
+          body: stale401Body,
         });
       } catch {
         // Request was already aborted by AbortController on account switch
@@ -151,11 +158,18 @@ test('移动版联调', async t => {
   await page.getByRole('button', { name: '登录' }).click();
   await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
 
-  // 释放甲账号的迟到 401 响应，乙账号应不受影响且保持自身 0 进度
+  // 释放甲账号迟到的真实 401 响应，随后刷新页面核实乙账号 Cookie、/api/auth/me 与进度完好
   releaseStaleProjects();
   await page.waitForTimeout(150);
   await page.unroute('**/api/projects');
+  await page.reload();
   await page.locator('.account-name').getByText('乙同学').waitFor();
+  const meAfterStale = await page.evaluate(async () => {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+    return { status: res.status, body: await res.json() };
+  });
+  assert.equal(meAfterStale.status, 200);
+  assert.equal(meAfterStale.body.user.username, 'mobile_bob');
   const bobAfterStale = await page.locator('.hero-banner').innerText();
   assert.match(bobAfterStale, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
 

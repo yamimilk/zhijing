@@ -1,52 +1,138 @@
 [
-  [
-    "系统架构设计师",
-    [
-      [
-        "数据库基础",
-        "Database",
-        "数据库事务具有原子性、一致性、隔离性和|持久性|四个基本特性。",
-        "关系表中用来唯一标识一行记录的选定候选键称为|主键|。",
-        "数据库中的索引可用于加快数据的|检索|。"
-      ],
-      [
-        "计算机网络",
-        "Network",
-        "在 TCP/IP 模型中，TCP 属于|传输层|协议。",
-        "IPv4 地址的长度为|32|位。",
-        "域名系统的英文缩写是|DNS|。"
-      ],
-      [
-        "计算机组成",
-        "Cpu",
-        "一个字节包含|8|个二进制位。",
-        "中央处理器的英文缩写为|CPU|。",
-        "计算机用二进制的 0 和|1|表示信息。"
-      ],
-      [
-        "信息安全",
-        "ShieldCheck",
-        "信息安全的三个基本属性是机密性、完整性和|可用性|。",
-        "对称加密使用|相同|的密钥进行加密和解密。",
-        "散列函数的输出也称为消息|摘要|。"
-      ]
+  {
+    "stableId": "prj_demo_arch",
+    "version": 1,
+    "title": "系统架构设计师",
+    "chapters": [
+      {
+        "stableId": "chp_demo_arch_db",
+        "title": "数据库基础",
+        "icon": "Database",
+        "questions": [
+          {
+            "stableId": "qst_demo_arch_db_01",
+            "version": 1,
+            "text": "数据库事务具有原子性、一致性、隔离性和|持久性|四个基本特性。"
+          },
+          {
+            "stableId": "qst_demo_arch_db_02",
+            "version": 1,
+            "text": "关系表中用来唯一标识一行记录的选定候选键称为|主键|。"
+          },
+          {
+            "stableId": "qst_demo_arch_db_03",
+            "version": 1,
+            "text": "数据库中的索引可用于加快数据的|检索|。"
+          }
+        ]
+      },
+      {
+        "stableId": "chp_demo_arch_net",
+        "title": "计算机网络",
+        "icon": "Network",
+        "questions": [
+          {
+            "stableId": "qst_demo_arch_net_01",
+            "version": 1,
+            "text": "在 TCP/IP 模型中，TCP 属于|传输层|协议。"
+          },
+          {
+            "stableId": "qst_demo_arch_net_02",
+            "version": 1,
+            "text": "IPv4 地址的长度为|32|位。"
+          },
+          {
+            "stableId": "qst_demo_arch_net_03",
+            "version": 1,
+            "text": "域名系统的英文缩写是|DNS|。"
+          }
+        ]
+      },
+      {
+        "stableId": "chp_demo_arch_cpu",
+        "title": "计算机组成",
+        "icon": "Cpu",
+        "questions": [
+          {
+            "stableId": "qst_demo_arch_cpu_01",
+            "version": 1,
+            "text": "一个字节包含|8|个二进制位。"
+          },
+          {
+            "stableId": "qst_demo_arch_cpu_02",
+            "version": 1,
+            "text": "中央处理器的英文缩写为|CPU|。"
+          },
+          {
+            "stableId": "qst_demo_arch_cpu_03",
+            "version": 1,
+            "text": "计算机用二进制的 0 和|1|表示信息。"
+          }
+        ]
+      },
+      {
+        "stableId": "chp_demo_arch_sec",
+        "title": "信息安全",
+        "icon": "ShieldCheck",
+        "questions": [
+          {
+            "stableId": "qst_demo_arch_sec_01",
+            "version": 1,
+            "text": "信息安全的三个基本属性是机密性、完整性和|可用性|。"
+          },
+          {
+            "stableId": "qst_demo_arch_sec_02",
+            "version": 1,
+            "text": "对称加密使用|相同|的密钥进行加密和解密。"
+          },
+          {
+            "stableId": "qst_demo_arch_sec_03",
+            "version": 1,
+            "text": "散列函数的输出也称为消息|摘要|。"
+          }
+        ]
+      }
     ]
-  ],
-  [
-    "咖啡入门",
-    [
-      [
-        "手冲准备",
-        "BookOpen",
-        "本次练习使用咖啡粉|15|克。",
-        "本次练习使用热水|240|克。"
-      ],
-      [
-        "品鉴记录",
-        "PencilLine",
-        "本次记录将口感分为轻盈和|醇厚|两类。",
-        "本次试饮的样品编号为|A01|。"
-      ]
+  },
+  {
+    "stableId": "prj_demo_coffee",
+    "version": 1,
+    "title": "咖啡入门",
+    "chapters": [
+      {
+        "stableId": "chp_demo_coffee_prep",
+        "title": "手冲准备",
+        "icon": "BookOpen",
+        "questions": [
+          {
+            "stableId": "qst_demo_coffee_prep_01",
+            "version": 1,
+            "text": "本次练习使用咖啡粉|15|克。"
+          },
+          {
+            "stableId": "qst_demo_coffee_prep_02",
+            "version": 1,
+            "text": "本次练习使用热水|240|克。"
+          }
+        ]
+      },
+      {
+        "stableId": "chp_demo_coffee_taste",
+        "title": "品鉴记录",
+        "icon": "PencilLine",
+        "questions": [
+          {
+            "stableId": "qst_demo_coffee_taste_01",
+            "version": 1,
+            "text": "本次记录将口感分为轻盈和|醇厚|两类。"
+          },
+          {
+            "stableId": "qst_demo_coffee_taste_02",
+            "version": 1,
+            "text": "本次试饮的样品编号为|A01|。"
+          }
+        ]
+      }
     ]
-  ]
+  }
 ]

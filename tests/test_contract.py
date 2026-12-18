@@ -1,12 +1,13 @@
 from copy import deepcopy
 from datetime import timedelta
+import json
 import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
 from apps.api.auth import now_utc
-from apps.api.catalog import PROJECTS
-from apps.api.database import sessions, user_progress
+from apps.api.catalog import load as load_catalog
+from apps.api.database import ROOT, sessions, user_progress
 from apps.api.main import create_app
 
 ANSWER_URL = "/api/projects/p0/questions/p0c0q0/answer"
@@ -204,10 +205,10 @@ def test_register_login_logout_and_validation(make_client):
     _assert_error(anon.post("/api/auth/login", json={"username": "alice_01", "password": "wrong"}), 401)
     _assert_error(anon.post("/api/auth/login", json={"username": "nobody_99", "password": "wrong"}), 401)
 
-    # Forged cookie is rejected and cleared
+    # Forged cookie is rejected without emitting Set-Cookie (avoids wiping another session on race)
     forged = anon.get("/api/projects", headers={"Cookie": "zhijing_session=forged-token"})
     _assert_error(forged, 401)
-    assert "Max-Age=0" in forged.headers.get("set-cookie", "")
+    assert "set-cookie" not in forged.headers
 
     # Re-login succeeds
     login = anon.post("/api/auth/login", json={"username": "ALICE_01", "password": "secret123"})
@@ -252,8 +253,11 @@ def test_multi_user_isolation_and_stable_id_persistence(engine, make_client):
     assert all(row.question_stable_id == expected_stable_id and row.question_version == 1 for row in stored)
 
 
-def test_stable_id_survives_reorder_insert_and_version_bump(engine):
-    with TestClient(create_app(engine)) as client:
+def test_stable_id_survives_reorder_insert_and_real_content_revision(engine):
+    raw_v1 = json.loads((ROOT / "demo.json").read_text(encoding="utf-8-sig"))
+    catalog_v1 = load_catalog(raw_v1)
+
+    with TestClient(create_app(engine, catalog=catalog_v1)) as client:
         assert client.post(
             "/api/auth/register", json={"username": "stable_u", "password": "password123"}
         ).status_code == 201
@@ -266,36 +270,24 @@ def test_stable_id_survives_reorder_insert_and_version_bump(engine):
         assert resp.status_code == 200
         assert client.put(STAR_URL, json={"star": True}).status_code == 200
 
-    # 1) Reorder q0 and q1 AND insert a brand-new question at index 0 (positional IDs shift!)
-    mutated = deepcopy(PROJECTS)
-    orig_qs = list(mutated["p0"]["questions"].values())
-    inserted_q = {
-        "id": "p0c0q0",
+    # 1) Mutate raw catalog JSON: insert a new question at index 0 and swap q0 & q1, then load via catalog.load()
+    raw_reordered = deepcopy(raw_v1)
+    db_qs = raw_reordered[0]["chapters"][0]["questions"]
+    inserted = {
         "stableId": "qst_inserted_00000001",
         "version": 1,
-        "chapterId": "p0c0",
-        "before": "新增题目：",
-        "after": "。",
-        "answer": "新答案",
-        "source": "新增题目：新答案。",
-        "location": "演示讲义 · 新增 · 第 0 段",
+        "text": "新增题目：|新答案|。",
     }
-    swapped = [inserted_q, orig_qs[1], orig_qs[0], *orig_qs[2:]]
-    new_questions = {}
-    for idx, item in enumerate(swapped):
-        pos_id = f"p0c0q{idx}" if idx < 4 else item["id"]
-        item = {**item, "id": pos_id}
-        new_questions[pos_id] = item
-    mutated["p0"]["questions"] = new_questions
+    raw_reordered[0]["chapters"][0]["questions"] = [inserted, db_qs[1], db_qs[0], *db_qs[2:]]
+    catalog_reordered = load_catalog(raw_reordered)
 
-    with TestClient(create_app(engine, catalog=mutated)) as client:
+    with TestClient(create_app(engine, catalog=catalog_reordered)) as client:
         assert client.post(
             "/api/auth/login", json={"username": "stable_u", "password": "password123"}
         ).status_code == 200
         after = client.get("/api/projects/p0").json()["questions"]
         by_stable = {q["stableId"]: q for q in after}
 
-        # Inserted question at p0c0q0 has clean progress
         assert by_stable["qst_inserted_00000001"]["id"] == "p0c0q0"
         assert (
             by_stable["qst_inserted_00000001"]["done"],
@@ -303,44 +295,56 @@ def test_stable_id_survives_reorder_insert_and_version_bump(engine):
             by_stable["qst_inserted_00000001"]["star"],
         ) == (False, False, False)
 
-        # Original q1 now at p0c0q1 stays untouched
         assert by_stable[q1_stable]["id"] == "p0c0q1"
         assert (by_stable[q1_stable]["done"], by_stable[q1_stable]["wrong"], by_stable[q1_stable]["star"]) == (False, False, False)
 
-        # Original q0 shifted to p0c0q2 retains exact progress & star!
         assert by_stable[q0_stable]["id"] == "p0c0q2"
         assert (by_stable[q0_stable]["done"], by_stable[q0_stable]["wrong"], by_stable[q0_stable]["star"]) == (True, True, True)
 
-    # 2) Version bump on original q0 (v1 -> v2): star preserved, done/wrong reset until re-answered
-    v2_catalog = deepcopy(mutated)
-    v2_catalog["p0"]["questions"]["p0c0q2"]["version"] = 2
-    with TestClient(create_app(engine, catalog=v2_catalog)) as client:
+    # 2) Real content revision through catalog.load(): change q0's wording AND answer text and bump version to 2
+    raw_v2 = deepcopy(raw_reordered)
+    revised_q0 = raw_v2[0]["chapters"][0]["questions"][2]
+    assert revised_q0["stableId"] == q0_stable
+    revised_q0["version"] = 2
+    revised_q0["text"] = "数据库事务的四大 ACID 特性中，D 代表|持久性(Durability)|。"
+    catalog_v2 = load_catalog(raw_v2)
+
+    with TestClient(create_app(engine, catalog=catalog_v2)) as client:
         assert client.post(
             "/api/auth/login", json={"username": "stable_u", "password": "password123"}
         ).status_code == 200
         q0_v2 = next(q for q in client.get("/api/projects/p0").json()["questions"] if q["stableId"] == q0_stable)
+        assert q0_v2["id"] == "p0c0q2"
         assert q0_v2["version"] == 2
+        assert "ACID" in q0_v2["before"]
+        # Star is preserved across real content revision, while done/wrong reset for v2
         assert (q0_v2["done"], q0_v2["wrong"], q0_v2["star"]) == (False, False, True)
 
-        # Re-answering v2 correctly updates stored question_version to 2 and marks done
-        correct_ans = v2_catalog["p0"]["questions"]["p0c0q2"]["answer"]
-        ans = client.post("/api/projects/p0/questions/p0c0q2/answer", json={"answer": correct_ans})
-        assert ans.status_code == 200
-        assert ans.json()["correct"] is True
-        assert ans.json()["version"] == 2
+        # Old v1 answer no longer passes; revised v2 answer passes and persists v2 progress
+        old_ans = client.post("/api/projects/p0/questions/p0c0q2/answer", json={"answer": "持久性"})
+        assert old_ans.status_code == 200
+        assert old_ans.json()["correct"] is False
+
+        new_ans = client.post("/api/projects/p0/questions/p0c0q2/answer", json={"answer": "持久性(Durability)"})
+        assert new_ans.status_code == 200
+        assert new_ans.json()["correct"] is True
+        assert new_ans.json()["version"] == 2
+        assert new_ans.json()["questionStableId"] == q0_stable
 
         q0_v2_after = next(q for q in client.get("/api/projects/p0").json()["questions"] if q["stableId"] == q0_stable)
         assert (q0_v2_after["done"], q0_v2_after["wrong"], q0_v2_after["star"]) == (True, False, True)
 
 
-def test_expired_session_rejected_and_cleaned(engine, make_client):
+def test_expired_session_rejected_and_cleaned_without_wiping_cookie(engine, make_client):
     alice = make_client("alice_exp", "pass1234")
     assert alice.get("/api/projects").status_code == 200
 
     with engine.begin() as conn:
         conn.execute(sa.update(sessions).values(expires_at=now_utc() - timedelta(minutes=1)))
 
-    _assert_error(alice.get("/api/projects"), 401)
+    resp = alice.get("/api/projects")
+    _assert_error(resp, 401)
+    assert "set-cookie" not in resp.headers
     with engine.connect() as conn:
         remaining = conn.execute(sa.select(sessions)).fetchall()
     assert remaining == []

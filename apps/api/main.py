@@ -64,14 +64,7 @@ def create_app(engine, catalog=None):
 
     @app.exception_handler(StarletteError)
     async def error(request, exc):
-        resp = JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
-        if (
-            exc.status_code == 401
-            and request.cookies.get(SESSION_COOKIE)
-            and request.url.path != "/api/auth/login"
-        ):
-            resp.delete_cookie(SESSION_COOKIE, path="/")
-        return resp
+        return JSONResponse({"error": str(exc.detail)}, status_code=exc.status_code)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
