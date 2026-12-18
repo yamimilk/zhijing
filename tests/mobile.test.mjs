@@ -2,18 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 import { createServer as vite } from 'vite';
-import { once } from 'node:events';
-import { createServer } from '../apps/api/server.mjs';
-
 test('移动版联调', async t => {
-  const api = createServer(':memory:');
-  api.listen(0, '127.0.0.1');
-  await once(api, 'listening');
-  t.after(() => api.close());
   const web = await vite({
     root: 'apps/web',
     server: { host: '127.0.0.1', port: 0,
-      proxy: { '/api': { target: 'http://127.0.0.1:' + api.address().port } } }
+      proxy: { '/api': { target: process.env.TEST_API } } }
   });
   t.after(() => web.close());
   await web.listen();
