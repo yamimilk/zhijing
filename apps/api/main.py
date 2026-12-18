@@ -23,6 +23,7 @@ from .auth import (
 )
 from .catalog import PROJECTS
 from .database import sessions, user_progress, users
+from .workspace import build_workspace_router, load_user_practice_projects
 
 
 class Answer(BaseModel):
@@ -54,13 +55,30 @@ def _user_payload(row) -> dict:
 
 def create_app(engine, catalog=None):
     project_catalog = PROJECTS if catalog is None else catalog
-    app = FastAPI(title="知径", version="0.3.0")
+    app = FastAPI(title="知径", version="0.4.0")
 
-    def question(pid, qid):
-        q = project_catalog.get(pid, {}).get("questions", {}).get(qid)
+    def all_projects_for(user_id: str) -> dict:
+        combined = {
+            pid: {**p, "isDemo": True}
+            for pid, p in project_catalog.items()
+        }
+        combined.update(load_user_practice_projects(engine, user_id))
+        return combined
+
+    def resolve_project(user_id: str, pid: str) -> dict:
+        if pid in project_catalog:
+            return {**project_catalog[pid], "isDemo": True}
+        custom = load_user_practice_projects(engine, user_id).get(pid)
+        if custom is None:
+            raise HTTPException(404, "项目不存在")
+        return custom
+
+    def resolve_question(user_id: str, pid: str, qid: str) -> tuple[dict, dict]:
+        p = resolve_project(user_id, pid)
+        q = p.get("questions", {}).get(qid)
         if q is None:
             raise HTTPException(404, "题目不存在")
-        return q
+        return p, q
 
     @app.exception_handler(StarletteError)
     async def error(request, exc):
@@ -123,9 +141,7 @@ def create_app(engine, catalog=None):
             raise HTTPException(401, "登录状态已过期，请重新登录")
         return _user_payload(row)
 
-    def write(user_id: str, pid: str, qid: str, *, set_answer: bool = False, correct=None, star=None):
-        p = project_catalog[pid]
-        q = p["questions"][qid]
+    def write(user_id: str, p: dict, q: dict, *, set_answer: bool = False, correct=None, star=None):
         now = now_utc()
         values = dict(
             user_id=user_id,
@@ -158,8 +174,7 @@ def create_app(engine, catalog=None):
         with engine.connect() as conn:
             return {(row.project_stable_id, row.question_stable_id): row for row in conn.execute(query)}
 
-    def rows(pid, records):
-        p = project_catalog[pid]
+    def rows(p: dict, records):
         p_stable = p["stableId"]
         for key, q in p["questions"].items():
             record = records.get((p_stable, q["stableId"]))
@@ -246,8 +261,8 @@ def create_app(engine, catalog=None):
     def projects(user: dict = Depends(require_user)):
         records = state(user["id"])
         result = []
-        for pid, p in project_catalog.items():
-            items = list(rows(pid, records))
+        for pid, p in all_projects_for(user["id"]).items():
+            items = list(rows(p, records))
             counts = {k: sum(q[k] for q in items) for k in ("done", "wrong", "star")}
             result.append(
                 dict(
@@ -255,6 +270,7 @@ def create_app(engine, catalog=None):
                     stableId=p["stableId"],
                     version=p["version"],
                     title=p["title"],
+                    isDemo=bool(p.get("isDemo", True)),
                     total=len(items),
                     **counts,
                 )
@@ -263,23 +279,22 @@ def create_app(engine, catalog=None):
 
     @app.get("/api/projects/{pid}")
     def detail(pid: str, user: dict = Depends(require_user)):
-        if pid not in project_catalog:
-            raise HTTPException(404, "项目不存在")
-        p = project_catalog[pid]
+        p = resolve_project(user["id"], pid)
         return {
             "id": p["id"],
             "stableId": p["stableId"],
             "version": p["version"],
             "title": p["title"],
+            "isDemo": bool(p.get("isDemo", True)),
             "chapters": p["chapters"],
-            "questions": list(rows(pid, state(user["id"], p["stableId"]))),
+            "questions": list(rows(p, state(user["id"], p["stableId"]))),
         }
 
     @app.post("/api/projects/{pid}/questions/{qid}/answer")
     def answer(pid: str, qid: str, body: Answer, user: dict = Depends(require_user)):
-        q = question(pid, qid)
+        p, q = resolve_question(user["id"], pid, qid)
         correct = body.answer.strip() == q["answer"]
-        write(user["id"], pid, qid, set_answer=True, correct=correct)
+        write(user["id"], p, q, set_answer=True, correct=correct)
         return dict(
             correct=correct,
             answer=q["answer"],
@@ -291,8 +306,10 @@ def create_app(engine, catalog=None):
 
     @app.put("/api/projects/{pid}/questions/{qid}/star")
     def star(pid: str, qid: str, body: Star, user: dict = Depends(require_user)):
-        question(pid, qid)
-        write(user["id"], pid, qid, star=body.star)
+        p, q = resolve_question(user["id"], pid, qid)
+        write(user["id"], p, q, star=body.star)
         return body
+
+    app.include_router(build_workspace_router(engine, require_user))
 
     return app
