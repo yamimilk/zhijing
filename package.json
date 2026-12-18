@@ -3,10 +3,11 @@
   "private": true,
   "version": "0.0.0",
   "scripts": {
-    "test": "node --test tests/*.test.*",
-    "api": "node apps/api/server.mjs",
+    "test": "node scripts/python.mjs pytest -q && node --test tests/prototype.test.cjs",
+    "api": "node scripts/python.mjs apps.api",
     "dev": "node scripts/dev.mjs",
-    "build": "vue-tsc -p apps/web/tsconfig.json && vite build apps/web"
+    "build": "vue-tsc -p apps/web/tsconfig.json && vite build apps/web",
+    "db": "node scripts/python.mjs apps.api db"
   },
   "devDependencies": {
     "playwright-core": "1.66.1"
