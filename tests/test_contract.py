@@ -1,4 +1,9 @@
+from datetime import timedelta
 import pytest
+import sqlalchemy as sa
+
+from apps.api.auth import now_utc
+from apps.api.database import sessions, user_progress
 
 ANSWER_URL = "/api/projects/p0/questions/p0c0q0/answer"
 STAR_URL = "/api/projects/p0/questions/p0c0q0/star"
@@ -27,10 +32,13 @@ def test_projects_list_contract(client):
     assert resp.status_code == 200
     projects = resp.json()
     assert isinstance(projects, list)
-    required = {"id", "title", "total", "done", "wrong", "star"}
+    required = {"id", "stableId", "version", "title", "total", "done", "wrong", "star"}
     for project in projects:
         assert isinstance(project, dict) and required <= project.keys()
         assert isinstance(project["id"], str)
+        assert isinstance(project["stableId"], str) and project["stableId"].startswith("prj_")
+        assert isinstance(project["version"], int) and not isinstance(project["version"], bool)
+        assert project["version"] >= 1
         assert isinstance(project["title"], str)
         for key in ("total", "done", "wrong", "star"):
             assert isinstance(project[key], int) and not isinstance(project[key], bool)
@@ -42,19 +50,24 @@ def test_projects_list_contract(client):
 def test_project_detail_contract(client):
     detail = _project(client, "p0")
     assert detail["id"] == "p0"
+    assert isinstance(detail["stableId"], str) and detail["stableId"].startswith("prj_")
+    assert isinstance(detail["version"], int) and detail["version"] >= 1
     assert isinstance(detail["title"], str)
     assert isinstance(detail["chapters"], list)
     for chapter in detail["chapters"]:
         assert isinstance(chapter, dict)
         assert isinstance(chapter["id"], str)
+        assert isinstance(chapter["stableId"], str) and chapter["stableId"].startswith("chp_")
         assert isinstance(chapter["title"], str)
     chapter_ids = {chapter["id"] for chapter in detail["chapters"]}
     assert isinstance(detail["questions"], list)
     for question in detail["questions"]:
         assert isinstance(question, dict)
-        for key in ("id", "chapterId", "before", "after", "done", "wrong", "star"):
+        for key in ("id", "stableId", "version", "chapterId", "before", "after", "done", "wrong", "star"):
             assert key in question
         assert isinstance(question["id"], str)
+        assert isinstance(question["stableId"], str) and question["stableId"].startswith("qst_")
+        assert isinstance(question["version"], int) and question["version"] >= 1
         assert isinstance(question["chapterId"], str)
         assert question["chapterId"] in chapter_ids
         assert isinstance(question["before"], str)
@@ -70,8 +83,10 @@ def test_answer_contract(client):
     assert resp.status_code == 200
     body = resp.json()
     assert body.get("correct") is False
-    for key in ("answer", "source", "location"):
+    for key in ("answer", "source", "location", "questionStableId"):
         assert isinstance(body.get(key), str)
+    assert body["questionStableId"].startswith("qst_")
+    assert isinstance(body.get("version"), int) and body["version"] >= 1
     correct_answer = body["answer"]
     assert correct_answer
 
@@ -79,7 +94,7 @@ def test_answer_contract(client):
     assert resp.status_code == 200
     body = resp.json()
     assert body.get("correct") is True
-    for key in ("answer", "source", "location"):
+    for key in ("answer", "source", "location", "questionStableId"):
         assert isinstance(body.get(key), str)
 
 
@@ -136,3 +151,111 @@ def test_cross_project_question_returns_404(client):
         404,
     )
     assert _question(client) == before
+
+
+def test_unauthenticated_access_returns_401(anon_client):
+    _assert_error(anon_client.get("/api/auth/me"), 401)
+    _assert_error(anon_client.get("/api/projects"), 401)
+    _assert_error(anon_client.get("/api/projects/p0"), 401)
+    _assert_error(anon_client.post(ANSWER_URL, json={"answer": ""}), 401)
+    _assert_error(anon_client.put(STAR_URL, json={"star": True}), 401)
+    _assert_error(anon_client.post("/api/auth/claim-demo"), 401)
+
+
+def test_register_login_logout_and_validation(make_client):
+    anon = make_client()
+    for bad in (
+        {"username": "ab", "password": "password123"},
+        {"username": "bad user", "password": "password123"},
+        {"username": "valid_user", "password": "123"},
+        {"username": 123, "password": "password123"},
+    ):
+        _assert_error(anon.post("/api/auth/register", json=bad), 400)
+
+    reg = anon.post(
+        "/api/auth/register",
+        json={"username": "Alice_01", "password": "secret123", "displayName": "爱丽丝"},
+    )
+    assert reg.status_code == 201
+    user = reg.json()["user"]
+    assert user["username"] == "alice_01"
+    assert user["displayName"] == "爱丽丝"
+    assert user["id"].startswith("usr_")
+
+    # Duplicate username (case-insensitive) returns 409
+    other = make_client()
+    _assert_error(
+        other.post("/api/auth/register", json={"username": "alice_01", "password": "another123"}),
+        409,
+    )
+
+    # Logout invalidates session immediately
+    out = anon.post("/api/auth/logout")
+    assert out.status_code == 200
+    assert out.json() == {"ok": True}
+    _assert_error(anon.get("/api/auth/me"), 401)
+    _assert_error(anon.get("/api/projects"), 401)
+
+    # Wrong password and unknown user both return 401
+    _assert_error(anon.post("/api/auth/login", json={"username": "alice_01", "password": "wrong"}), 401)
+    _assert_error(anon.post("/api/auth/login", json={"username": "nobody_99", "password": "wrong"}), 401)
+
+    # Forged cookie is rejected and cleared
+    forged = anon.get("/api/projects", headers={"Cookie": "zhijing_session=forged-token"})
+    _assert_error(forged, 401)
+    assert "Max-Age=0" in forged.headers.get("set-cookie", "")
+
+    # Re-login succeeds
+    login = anon.post("/api/auth/login", json={"username": "ALICE_01", "password": "secret123"})
+    assert login.status_code == 200
+    assert login.json()["user"]["id"] == user["id"]
+    assert anon.get("/api/auth/me").status_code == 200
+
+
+def test_multi_user_isolation_and_stable_id_persistence(engine, make_client):
+    alice = make_client("alice_iso", "pass1234", "甲")
+    bob = make_client("bob_iso", "pass1234", "乙")
+
+    # Alice answers p0c0q0 wrong and stars p0c0q0 + p0c0q1
+    r_wrong = alice.post(ANSWER_URL, json={"answer": "错误答案"})
+    assert r_wrong.status_code == 200
+    correct_answer = r_wrong.json()["answer"]
+    expected_stable_id = r_wrong.json()["questionStableId"]
+    assert alice.put(STAR_URL, json={"star": True}).status_code == 200
+    assert alice.put("/api/projects/p0/questions/p0c0q1/star", json={"star": True}).status_code == 200
+
+    # Bob answers p0c0q0 right and stars p1c0q0
+    r_right = bob.post(ANSWER_URL, json={"answer": correct_answer})
+    assert r_right.status_code == 200
+    assert r_right.json()["correct"] is True
+    assert r_right.json()["questionStableId"] == expected_stable_id
+    assert bob.put("/api/projects/p1/questions/p1c0q0/star", json={"star": True}).status_code == 200
+
+    alice_projects = {p["id"]: p for p in alice.get("/api/projects").json()}
+    bob_projects = {p["id"]: p for p in bob.get("/api/projects").json()}
+
+    assert (alice_projects["p0"]["done"], alice_projects["p0"]["wrong"], alice_projects["p0"]["star"]) == (1, 1, 2)
+    assert (alice_projects["p1"]["done"], alice_projects["p1"]["wrong"], alice_projects["p1"]["star"]) == (0, 0, 0)
+    assert (bob_projects["p0"]["done"], bob_projects["p0"]["wrong"], bob_projects["p0"]["star"]) == (1, 0, 0)
+    assert (bob_projects["p1"]["done"], bob_projects["p1"]["wrong"], bob_projects["p1"]["star"]) == (0, 0, 1)
+
+    with engine.connect() as conn:
+        stored = conn.execute(
+            sa.select(user_progress.c.question_stable_id, user_progress.c.question_version)
+            .where(user_progress.c.question_id == "p0c0q0")
+        ).fetchall()
+    assert len(stored) == 2
+    assert all(row.question_stable_id == expected_stable_id and row.question_version == 1 for row in stored)
+
+
+def test_expired_session_rejected_and_cleaned(engine, make_client):
+    alice = make_client("alice_exp", "pass1234")
+    assert alice.get("/api/projects").status_code == 200
+
+    with engine.begin() as conn:
+        conn.execute(sa.update(sessions).values(expires_at=now_utc() - timedelta(minutes=1)))
+
+    _assert_error(alice.get("/api/projects"), 401)
+    with engine.connect() as conn:
+        remaining = conn.execute(sa.select(sessions)).fetchall()
+    assert remaining == []

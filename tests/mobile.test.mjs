@@ -28,6 +28,17 @@ test('移动版联调', async t => {
     }
   };
   await page.goto(web.resolvedUrls.local[0]);
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await fits();
+
+  // 注册第一个账号
+  await page.getByRole('tab', { name: '注册账号' }).click();
+  await page.locator('input[name="username"]').fill('mobile_alice');
+  await page.locator('input[name="displayName"]').fill('甲同学');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.locator('input[name="confirmPassword"]').fill('password123');
+  await page.getByRole('button', { name: '创建账号并进入' }).click();
+
   await page.getByText('系统架构设计师').first().waitFor();
   await fits();
   const click = text => page.getByText(text, { exact: true }).first().click();
@@ -44,6 +55,7 @@ test('移动版联调', async t => {
   await page.locator('.source-panel').getByText(/持久性/).waitFor();
   await fits();
   await page.reload();
+  await page.getByText('系统架构设计师').first().waitFor();
   await click('继续练习');
   await page.locator('input').first().fill('主键');
   await click('提交答案');
@@ -59,5 +71,21 @@ test('移动版联调', async t => {
     const summary = await page.locator('.hero-banner').innerText();
     assert.match(summary, title === '咖啡入门' ? /错题\s*0.*收藏\s*0/s : /错题\s*1.*收藏\s*1/s);
   }
+
+  // 退出并注册第二个账号，验证跨账号进度完全隔离
+  await page.getByLabel('账号与会话').click();
+  await page.getByRole('menuitem', { name: '退出登录' }).click();
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await page.getByRole('tab', { name: '注册账号' }).click();
+  await page.locator('input[name="username"]').fill('mobile_bob');
+  await page.locator('input[name="displayName"]').fill('乙同学');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.locator('input[name="confirmPassword"]').fill('password123');
+  await page.getByRole('button', { name: '创建账号并进入' }).click();
+  await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
+  await fits();
+  const bobSummary = await page.locator('.hero-banner').innerText();
+  assert.match(bobSummary, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
+
   assert.deepEqual(errors, []);
 });

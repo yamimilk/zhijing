@@ -26,6 +26,35 @@ def engine():
 
 
 @pytest.fixture
-def client(engine):
+def anon_client(engine):
     with TestClient(create_app(engine)) as session:
         yield session
+
+
+@pytest.fixture
+def make_client(engine):
+    app = create_app(engine)
+    created = []
+
+    def _factory(username=None, password="password123", display_name=None):
+        session = TestClient(app)
+        session.__enter__()
+        created.append(session)
+        if username is not None:
+            payload = {"username": username, "password": password}
+            if display_name is not None:
+                payload["displayName"] = display_name
+            resp = session.post("/api/auth/register", json=payload)
+            assert resp.status_code == 201, resp.text
+        return session
+
+    try:
+        yield _factory
+    finally:
+        for session in created:
+            session.__exit__(None, None, None)
+
+
+@pytest.fixture
+def client(make_client):
+    return make_client("tester_a", "password123", "测试甲")
