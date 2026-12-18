@@ -27,6 +27,6 @@ npm run dev
 
 npm test 运行 pytest、原 Node 契约、浏览器联调和静态原型回归。测试使用随机 PostgreSQL schema，要求建 schema 权限。Windows 默认 Edge，Linux 默认 Google Chrome，可设置 BROWSER_PATH。仅测 Python 接口可运行 node scripts/python.mjs pytest tests/test_contract.py tests/test_storage.py。
 
-[两轮复盘](docs/P1-P2-retrospective.md) · [提交流程](CONTRIBUTING.md) · [助手约定](AGENTS.md) · [设计评审](刷题软件设计与交叉评审.md)
+[P3 规划与分工变更](docs/P3-plan.md) · [两轮复盘](docs/P1-P2-retrospective.md) · [提交流程](CONTRIBUTING.md) · [助手约定](AGENTS.md) · [设计评审](刷题软件设计与交叉评审.md)
 
 app/ 和知径.html 是旧版原型，使用独立的浏览器存储。正式网页位于 apps/web，服务位于 apps/api。
