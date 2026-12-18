@@ -5,6 +5,7 @@ import {
   ArrowRight,
   CheckCircle2,
   FilePlus2,
+  FileUp,
   FolderPlus,
   History,
   PauseCircle,
@@ -19,18 +20,23 @@ import {
   createSourcePassage,
   createWorkspaceProject,
   deleteSourcePassage,
+  deleteWorkspaceDocument,
   extractPassageCandidates,
   fetchWorkspaceDetail,
   fetchWorkspaceProjects,
   getErrorMessage,
   isAbortError,
   isUnauthorizedError,
+  replaceWorkspaceDocument,
   transitionReviewQuestion,
   updatePassageConflict,
+  uploadWorkspaceDocument,
 } from '../api'
 import type {
+  ParseStatus,
   ReviewQuestionItem,
   ReviewQuestionStatus,
+  SourceDocumentItem,
   SourcePassageItem,
   WorkspaceDetail,
   WorkspaceProjectSummary,
@@ -66,6 +72,11 @@ const manualKeypoint = ref<string>('')
 const manualAnswerText = ref<string>('')
 const manualReason = ref<string>('')
 
+// Document upload & replace refs
+const uploadInputRef = ref<HTMLInputElement | null>(null)
+const replaceInputRef = ref<HTMLInputElement | null>(null)
+const replacingDocId = ref<string | null>(null)
+
 // Review filter & per-question notes / audit expansion
 const statusFilter = ref<'all' | ReviewQuestionStatus>('all')
 const noteByQuestion = ref<Record<string, string>>({})
@@ -74,6 +85,12 @@ const expandedAudit = ref<Record<string, boolean>>({})
 let loadSeq = 0
 let formOwnerProjectId = ''
 let controller: AbortController | null = null
+
+const PARSE_STATUS_LABELS: Record<ParseStatus, string> = {
+  parsed: '解析成功',
+  needs_review: '待核查',
+  failed: '解析失败',
+}
 
 const STATUS_LABELS: Record<ReviewQuestionStatus, string> = {
   draft: '草稿',
@@ -148,6 +165,7 @@ function resetProjectScopedForms(): void {
   statusFilter.value = 'all'
   noteByQuestion.value = {}
   expandedAudit.value = {}
+  replacingDocId.value = null
 }
 
 async function loadDetail(pid: string): Promise<void> {
@@ -239,6 +257,95 @@ async function handleCreateProject(): Promise<void> {
     emit('projects-changed')
   } catch (err: unknown) {
     handleError(err, '创建项目失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  return `${(size / (1024 * 1024)).toFixed(2)} MB`
+}
+
+async function handleDocumentFileSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  const pid = detail.value?.project.id
+  if (!file || !pid || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const res = await uploadWorkspaceDocument(pid, file)
+    if (res.document.parseStatus === 'parsed') {
+      studioNotice.value = `已上传并解析「${res.document.filename}」，生成 ${res.passages.length} 条只读原文片段`
+    } else if (res.document.parseStatus === 'needs_review') {
+      studioNotice.value = `「${res.document.filename}」已标记为待核查：${res.document.parseError}`
+    } else {
+      studioNotice.value = `「${res.document.filename}」解析失败已隔离：${res.document.parseError}`
+    }
+    if (formOwnerProjectId === pid) {
+      await loadDetail(pid)
+    }
+  } catch (err: unknown) {
+    handleError(err, '资料上传解析失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+function triggerReplaceDocument(doc: SourceDocumentItem): void {
+  if (busy.value) return
+  replacingDocId.value = doc.id
+  replaceInputRef.value?.click()
+}
+
+async function handleReplaceFileSelected(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  const pid = detail.value?.project.id
+  const docId = replacingDocId.value
+  replacingDocId.value = null
+  if (!file || !pid || !docId || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const res = await replaceWorkspaceDocument(pid, docId, file)
+    const suspendHint =
+      res.suspendedCount && res.suspendedCount > 0
+        ? `，已自动挂起 ${res.suspendedCount} 道旧版本题目`
+        : ''
+    studioNotice.value = `已替换为 v${res.document.version}（${PARSE_STATUS_LABELS[res.document.parseStatus]}，新增 ${res.passages.length} 条片段${suspendHint}）`
+    if (formOwnerProjectId === pid) {
+      await loadDetail(pid)
+    }
+    emit('projects-changed')
+  } catch (err: unknown) {
+    handleError(err, '替换资料失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleDeleteDocument(doc: SourceDocumentItem): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const res = await deleteWorkspaceDocument(pid, doc.id)
+    studioNotice.value = `已删除原件「${doc.filename}」并撤销 ${res.removedQuestions} 道依赖题目`
+    if (formOwnerProjectId === pid) {
+      await loadDetail(pid)
+    }
+    emit('projects-changed')
+  } catch (err: unknown) {
+    handleError(err, '删除原件失败')
   } finally {
     busy.value = false
   }
@@ -515,10 +622,101 @@ onBeforeUnmount(() => {
           </button>
         </div>
         <div class="studio-counts-row">
+          <span class="pill pill-muted">资料 {{ detail.documents.length }}</span>
           <span class="pill pill-muted">原文 {{ detail.passages.length }}</span>
           <span class="pill pill-amber">待审 {{ detail.project.counts.pending_review }}</span>
           <span class="pill pill-green">已发布 {{ detail.project.counts.approved }}</span>
           <span class="pill pill-red">挂起 {{ detail.project.counts.suspended }}</span>
+        </div>
+      </section>
+
+      <!-- Document library upload & parser (P3-3) -->
+      <section class="card studio-card" aria-label="资料库上传与解析">
+        <div class="section-header">
+          <h3 class="section-title">0. 资料库上传与解析</h3>
+          <span class="section-meta">TXT / MD / DOCX / PDF · ≤5MB</span>
+        </div>
+
+        <input
+          ref="uploadInputRef"
+          type="file"
+          accept=".txt,.md,.markdown,.docx,.pdf"
+          aria-label="上传学习资料文件"
+          style="display: none"
+          @change="handleDocumentFileSelected"
+        />
+        <input
+          ref="replaceInputRef"
+          type="file"
+          accept=".txt,.md,.markdown,.docx,.pdf"
+          aria-label="替换资料文件"
+          style="display: none"
+          @change="handleReplaceFileSelected"
+        />
+
+        <button
+          type="button"
+          class="btn btn-primary btn-block"
+          :disabled="busy"
+          @click="uploadInputRef?.click()"
+        >
+          <FileUp :size="15" />
+          <span>上传并解析资料</span>
+        </button>
+        <div class="studio-location">
+          原件按哈希冻结并存于本机私有目录（不提交 Git），加密/扫描件与表格风险项自动隔离。
+        </div>
+
+        <div v-if="detail.documents.length > 0" class="studio-list">
+          <article
+            v-for="doc in detail.documents"
+            :key="doc.id"
+            class="studio-item"
+          >
+            <div class="question-row-top">
+              <div class="question-tags">
+                <span class="pill pill-muted">v{{ doc.version }}</span>
+                <span
+                  class="pill"
+                  :class="{
+                    'pill-green': doc.parseStatus === 'parsed',
+                    'pill-amber': doc.parseStatus === 'needs_review',
+                    'pill-red': doc.parseStatus === 'failed',
+                  }"
+                >
+                  {{ PARSE_STATUS_LABELS[doc.parseStatus] }}
+                </span>
+                <span class="pill pill-muted">{{ formatBytes(doc.byteSize) }}</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :aria-label="`删除原件 ${doc.filename}`"
+                :disabled="busy"
+                @click="handleDeleteDocument(doc)"
+              >
+                <Trash2 :size="14" />
+              </button>
+            </div>
+            <div class="studio-keypoint">{{ doc.filename }}</div>
+            <div class="studio-location">
+              哈希 {{ doc.fileHash.slice(0, 12) }} · 提取 {{ doc.passageCount }} 段 · 解析器 {{ doc.parserVersion }}
+            </div>
+            <div v-if="doc.parseError" class="studio-block-box" role="status">
+              {{ doc.parseError }}
+            </div>
+            <div class="studio-action-bar">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="busy"
+                @click="triggerReplaceDocument(doc)"
+              >
+                <RefreshCw :size="14" />
+                <span>替换重试</span>
+              </button>
+            </div>
+          </article>
         </div>
       </section>
 

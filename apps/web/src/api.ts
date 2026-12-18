@@ -7,6 +7,7 @@ import type {
   ReviewQuestionItem,
   SourcePassageItem,
   StarResponse,
+  UploadDocumentResponse,
   WorkspaceDetail,
   WorkspaceProjectSummary,
 } from './types'
@@ -38,7 +39,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   try {
     const headers = new Headers(init?.headers)
     headers.set('Accept', 'application/json')
-    if (init?.body !== undefined && !headers.has('Content-Type')) {
+    if (
+      init?.body !== undefined &&
+      typeof init.body === 'string' &&
+      !headers.has('Content-Type')
+    ) {
       headers.set('Content-Type', 'application/json')
     }
     response = await fetch(url, { credentials: 'same-origin', ...init, headers })
@@ -264,6 +269,51 @@ export function transitionReviewQuestion(
     {
       method: 'POST',
       body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function uploadWorkspaceDocument(
+  projectId: string,
+  file: File,
+): Promise<UploadDocumentResponse> {
+  return requestJson<UploadDocumentResponse>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/documents?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  )
+}
+
+export function replaceWorkspaceDocument(
+  projectId: string,
+  documentId: string,
+  file: File,
+): Promise<UploadDocumentResponse> {
+  return requestJson<UploadDocumentResponse>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}/replace?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  )
+}
+
+export function deleteWorkspaceDocument(
+  projectId: string,
+  documentId: string,
+): Promise<{ ok: boolean; removedQuestions: number }> {
+  return requestJson<{ ok: boolean; removedQuestions: number }>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}`,
+    {
+      method: 'DELETE',
     },
   )
 }

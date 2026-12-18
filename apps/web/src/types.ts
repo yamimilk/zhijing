@@ -87,9 +87,28 @@ export interface WorkspaceProjectSummary {
   createdAt: string
 }
 
+export type ParseStatus = 'parsed' | 'needs_review' | 'failed'
+
+export interface SourceDocumentItem {
+  id: string
+  projectId: string
+  filename: string
+  fileExt: string
+  fileHash: string
+  byteSize: number
+  parserVersion: string
+  parseStatus: ParseStatus
+  parseError: string
+  passageCount: number
+  version: number
+  createdAt: string
+  updatedAt: string
+}
+
 export interface SourcePassageItem {
   id: string
   projectId: string
+  documentId?: string | null
   chapterTitle: string
   location: string
   content: string
@@ -137,8 +156,15 @@ export interface ReviewQuestionItem {
 
 export interface WorkspaceDetail {
   project: WorkspaceProjectSummary
+  documents: SourceDocumentItem[]
   passages: SourcePassageItem[]
   questions: ReviewQuestionItem[]
+}
+
+export interface UploadDocumentResponse {
+  document: SourceDocumentItem
+  passages: SourcePassageItem[]
+  suspendedCount?: number
 }
 
 export interface ExtractCandidatesResponse {
