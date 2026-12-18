@@ -10,6 +10,15 @@ jobs:
   prototype:
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: quiz_test
+          POSTGRES_PASSWORD: ci_only
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 3s --health-timeout 3s --health-retries 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,8 +36,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - run: python -m pip install -r requirements.txt
       - run: npm ci --ignore-scripts
       - run: npm run build
       - run: npm test
         env:
+          DATABASE_URL: postgresql+psycopg://postgres:ci_only@127.0.0.1:5432/quiz_test
           BROWSER_PATH: /usr/bin/google-chrome

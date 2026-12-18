@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
-import { createServer } from "../apps/api/server.mjs";
-
-let server;
-let baseUrl;
+import { describe, it } from "node:test";
+const baseUrl = process.env.TEST_API;
 let projectA;
 let projectB;
 let qA;
@@ -137,33 +134,6 @@ async function expectError(res, status) {
 }
 
 describe("API 黑盒契约（node:test + fetch）", () => {
-  before(async () => {
-    server = createServer(":memory:");
-    await new Promise((resolve, reject) => {
-      const onError = (err) => reject(err);
-      server.once("error", onError);
-      server.listen(0, "127.0.0.1", () => {
-        server.removeListener("error", onError);
-        resolve();
-      });
-    });
-    const address = server.address();
-    assert.ok(address && typeof address === "object");
-    baseUrl = `http://127.0.0.1:${address.port}`;
-  });
-
-  after(async () => {
-    if (!server) return;
-    await new Promise((resolve, reject) => {
-      server.close((err) => {
-        if (err && err.code !== "ERR_SERVER_NOT_RUNNING") reject(err);
-        else resolve();
-      });
-      server.closeIdleConnections?.();
-      server.closeAllConnections?.();
-    });
-  });
-
   it("暴露两个合成项目：ID/字段/类型完整，列表与详情一致", async () => {
     const rows = await getProjects();
     assert.ok(rows.length >= 2, "应至少有两个合成项目");

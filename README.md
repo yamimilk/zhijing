@@ -1,21 +1,32 @@
 # 知径 · Zhijing
 
-移动优先的通用资料刷题应用。当前为 Vue 3 + Node.js 24 + SQLite 的本地单用户版。内置两套合成示例，不接入真实教材、上传解析或模型服务。
+移动优先的通用资料刷题应用。P2 使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本地使用，访问同一实例的浏览器共享演示档案。两个项目的题目来自 apps/api/demo.json，练习、错题与收藏状态存入 PostgreSQL。未实现用户登录、上传解析或 AI 出题。
 
-## 启动联调版
+## 首次启动
 
-在仓库根目录使用 Node.js 24.24 运行 npm ci --ignore-scripts，再运行 npm run dev。打开 http://127.0.0.1:5173 ，按 Ctrl+C 退出。API 监听 127.0.0.1:8787，记录保存在用户主目录 .zhijing/demo-v1.sqlite，同一服务的浏览器共用记录。请勿公开部署。npm run build 检查类型并构建网页，构建产物仍需配合 API。
+准备 Node.js 24、Python 3.14、Docker Compose v2。Windows PowerShell 在根目录执行：
 
-## 旧版静态原型（独立浏览器记录）
+~~~powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+npm ci --ignore-scripts
+npm run db
+npm run dev
+~~~
 
-浏览器打开 [原型入口](app/index.html) 或下载单文件知径.html 后离线打开。点击继续练习，提交答案后查看原文，再进入复习。点击左上角切换项目。
+再次启动只需 Docker 正常运行，执行 npm run db 和 npm run dev。网页 http://127.0.0.1:5173 ，API 文档 http://127.0.0.1:8787/docs 。Ctrl+C 停止网页和 API。单独启动服务可用 npm run api。npm run build 检查类型并构建 Vue，静态产物仍需后端。
 
-![移动端预览](preview.png)
+## 数据与升级
 
-## 开发与测试
+- npm run db 只启动本机 PostgreSQL，端口 55432，卷 zhijing_pgdata。密码自动写到用户主目录 .zhijing/pg-password。请妥善保管，移除文件不会更改现有数据库密码。不要删除卷。
+- 外部实例可用环境变量 DATABASE_URL 指向专用数据库，格式为 postgresql+psycopg://USER:PASSWORD@HOST:PORT/DB。此时跳过 npm run db。应用启动前自动执行 Alembic upgrade head，须有建表权限。不要使用生产数据运行测试。
+- 旧联调版迁移：先停止旧服务，备份用户目录 .zhijing/demo-v1.sqlite。启动数据库，核实目标为空或允许补写，运行 node scripts/python.mjs apps.api import。只读导入同机旧记录，按档案、项目、题目去重，已有记录优先。未知题号或非法状态会触发整批回滚。静态原型的浏览器记录独立，不参与迁移。
+- 回退时先停止新服务并备份 PostgreSQL，使用 P1 提交 a0a2b9f 与原 SQLite 快照。新产生的数据不会自动反向同步。
 
-使用 Node.js 24 和 npm。运行 npm ci --ignore-scripts，再运行 npm test。Windows 默认使用标准路径下的 Edge，Linux 默认使用 Google Chrome。可通过环境变量 BROWSER_PATH 指定浏览器可执行文件。
+## 验证
 
-[设计评审](刷题软件设计与交叉评审.md) · [提交流程](CONTRIBUTING.md) · [助手约定](AGENTS.md)
+npm test 运行 pytest、原 Node 契约、浏览器联调和静态原型回归。测试使用随机 PostgreSQL schema，要求建 schema 权限。Windows 默认 Edge，Linux 默认 Google Chrome，可设置 BROWSER_PATH。仅测 Python 接口可运行 node scripts/python.mjs pytest tests/test_contract.py tests/test_storage.py。
 
-app/ 是已确认的原型快照，图标授权见 app/LICENSE-lucide.txt。正式前端位于 apps/web，后端位于 apps/api。按网页交互、项目与题库、练习与复习、后端与证据校验、上传解析的顺序推进。
+[两轮复盘](docs/P1-P2-retrospective.md) · [提交流程](CONTRIBUTING.md) · [助手约定](AGENTS.md) · [设计评审](刷题软件设计与交叉评审.md)
+
+app/ 和知径.html 是旧版原型，使用独立的浏览器存储。正式网页位于 apps/web，服务位于 apps/api。
