@@ -16,6 +16,32 @@ progress = sa.Table(
     sa.Column("correct", sa.Boolean),
     sa.Column("star", sa.Boolean, nullable=False, server_default=sa.false()),
 )
+users = sa.Table(
+    "users", metadata,
+    sa.Column("id", sa.String(40), primary_key=True),
+    sa.Column("username", sa.String(64), unique=True, nullable=False),
+    sa.Column("display_name", sa.String(64), nullable=False),
+    sa.Column("password_hash", sa.String(256), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+)
+sessions = sa.Table(
+    "sessions", metadata,
+    sa.Column("token_hash", sa.String(64), primary_key=True),
+    sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+    sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
+)
+user_progress = sa.Table(
+    "user_progress", metadata,
+    sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    sa.Column("project_id", sa.String(64), primary_key=True),
+    sa.Column("question_id", sa.String(64), primary_key=True),
+    sa.Column("question_stable_id", sa.String(64), nullable=False),
+    sa.Column("question_version", sa.Integer, nullable=False, server_default="1"),
+    sa.Column("correct", sa.Boolean),
+    sa.Column("star", sa.Boolean, nullable=False, server_default=sa.false()),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+)
 PROFILE = "demo-v1"
 
 
