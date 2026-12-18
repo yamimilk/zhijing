@@ -80,6 +80,7 @@ const actionError = ref<string | null>(null)
 const pendingStarRetry = ref<{ questionId: string; targetStar: boolean } | null>(null)
 
 let authSessionSeq = 0
+let projectsRequestSeq = 0
 let detailRequestSeq = 0
 let sessionAbortController: AbortController | null = null
 
@@ -229,6 +230,7 @@ function syncProjectSummaryFromDetail(): void {
 
 function resetAuthenticatedState(notice: string | null = null): void {
   authSessionSeq += 1
+  projectsRequestSeq += 1
   detailRequestSeq += 1
   sessionAbortController?.abort()
   sessionAbortController = null
@@ -369,6 +371,7 @@ async function loadProjectDetail(projectId: string): Promise<void> {
 async function loadInitial(): Promise<void> {
   if (!currentUser.value) return
   const sessionSeq = authSessionSeq
+  const listSeq = ++projectsRequestSeq
   const signal = sessionAbortController?.signal
   loadingProjects.value = true
   projectsError.value = null
@@ -376,7 +379,7 @@ async function loadInitial(): Promise<void> {
 
   try {
     const list = await fetchProjects(signal)
-    if (sessionSeq !== authSessionSeq) return
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq) return
     projects.value = list
     const first = list[0]
     if (first) {
@@ -392,14 +395,14 @@ async function loadInitial(): Promise<void> {
       projectDetail.value = null
     }
   } catch (err: unknown) {
-    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq || isAbortError(err)) return
     if (isUnauthorizedError(err)) {
       handleUnauthorized(getErrorMessage(err), sessionSeq)
       return
     }
     projectsError.value = getErrorMessage(err, '项目列表加载失败，请重试')
   } finally {
-    if (sessionSeq === authSessionSeq) {
+    if (sessionSeq === authSessionSeq && listSeq === projectsRequestSeq) {
       loadingProjects.value = false
     }
   }
@@ -648,12 +651,14 @@ async function handleOpenPracticeForProject(projectId: string): Promise<void> {
 }
 
 async function refreshProjectsSilently(): Promise<void> {
-  if (!currentUser.value) return
+  if (!currentUser.value || loadingProjects.value) return
   const sessionSeq = authSessionSeq
+  const listSeq = ++projectsRequestSeq
+  const detailSnapshot = detailRequestSeq
   const signal = sessionAbortController?.signal
   try {
     const list = await fetchProjects(signal)
-    if (sessionSeq !== authSessionSeq) return
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq) return
     projects.value = list
     const targetId =
       selectedProjectId.value &&
@@ -662,16 +667,23 @@ async function refreshProjectsSilently(): Promise<void> {
         : list[0]?.id ?? ''
     selectedProjectId.value = targetId
     if (targetId) {
-      const seq = ++detailRequestSeq
+      if (detailRequestSeq !== detailSnapshot || loadingDetail.value) return
       const detail = await fetchProjectDetail(targetId, signal)
-      if (sessionSeq !== authSessionSeq || seq !== detailRequestSeq) return
+      if (
+        sessionSeq !== authSessionSeq ||
+        listSeq !== projectsRequestSeq ||
+        detailRequestSeq !== detailSnapshot ||
+        loadingDetail.value
+      ) {
+        return
+      }
       projectDetail.value = detail
       syncProjectSummaryFromDetail()
-    } else {
+    } else if (detailRequestSeq === detailSnapshot && !loadingDetail.value) {
       projectDetail.value = null
     }
   } catch (err: unknown) {
-    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq || isAbortError(err)) return
     if (isUnauthorizedError(err)) {
       handleUnauthorized(getErrorMessage(err), sessionSeq)
     }

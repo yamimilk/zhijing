@@ -136,13 +136,26 @@ function handleError(err: unknown, fallback: string): void {
   studioError.value = getErrorMessage(err, fallback)
 }
 
+function resetProjectScopedForms(): void {
+  chapterTitle.value = ''
+  passageLocation.value = ''
+  passageContent.value = ''
+  manualPassageId.value = ''
+  manualKeypoint.value = ''
+  manualAnswerText.value = ''
+  manualReason.value = ''
+  statusFilter.value = 'all'
+  noteByQuestion.value = {}
+  expandedAudit.value = {}
+}
+
 async function loadDetail(pid: string): Promise<void> {
   const seq = ++loadSeq
   controller?.abort()
   controller = new AbortController()
   if (detail.value?.project.id !== pid) {
     detail.value = null
-    manualPassageId.value = ''
+    resetProjectScopedForms()
   }
   loadingDetail.value = true
   studioError.value = null
