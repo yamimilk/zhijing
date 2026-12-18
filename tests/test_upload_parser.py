@@ -330,7 +330,7 @@ def test_upload_pdf_page_tree_encoding_and_validation_guards(make_client):
         b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
         b"4 0 obj\n<< /Length " + str(len(tricky_stream)).encode("ascii") + b" >>\nstream\n"
         + tricky_stream + b"\nendstream\nendobj\n"
-        b"trailer\n<< /Custom << /Key <AB>>> /Other << /Root 99 0 R >> /Root 1 0 R >>\n% trailer endobj\n%%EOF\n"
+        b"trailer\n<< /Custom << /Key <AB>>> /Note (example trailer text) /Other << /Root 99 0 R >> /Root 1 0 R >>\n% trailer endobj\n%%EOF\n"
     )
     r_tricky = alice.post(f"/api/workspace/projects/{pid}/documents?filename=tricky.pdf", content=tricky_pdf)
     assert r_tricky.status_code == 201, r_tricky.text

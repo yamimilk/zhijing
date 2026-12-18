@@ -461,8 +461,8 @@ def _has_xref_stream_object(objects: dict[int, bytes]) -> bool:
     return False
 
 
-def _strip_pdf_comments(buf: bytes) -> bytes:
-    """Strip PDF %... comments while preserving (...) string literals."""
+def _strip_pdf_comments_and_strings(buf: bytes) -> bytes:
+    """Strip PDF %... comments and blank (...) string bodies for structural trailer scanning."""
     out = bytearray()
     i = 0
     n = len(buf)
@@ -470,19 +470,19 @@ def _strip_pdf_comments(buf: bytes) -> bytes:
     while i < n:
         ch = buf[i]
         if paren_depth > 0:
-            out.append(ch)
             if ch == ord("\\") and i + 1 < n:
-                out.append(buf[i + 1])
                 i += 2
                 continue
             if ch == ord("("):
                 paren_depth += 1
             elif ch == ord(")"):
                 paren_depth -= 1
+                if paren_depth == 0:
+                    out.append(ord(")"))
             i += 1
         elif ch == ord("("):
             paren_depth = 1
-            out.append(ch)
+            out.append(ord("("))
             i += 1
         elif ch == ord("%"):
             while i < n and buf[i] not in (10, 13):
@@ -554,7 +554,7 @@ def _resolve_pdf_page_order(
     post_obj_tail = data[last_obj_end:]
     if len(post_obj_tail) > 16384:
         post_obj_tail = post_obj_tail[-16384:]
-    cleaned_tail = _strip_pdf_comments(post_obj_tail)
+    cleaned_tail = _strip_pdf_comments_and_strings(post_obj_tail)
     trailer_matches = list(re.finditer(rb"(?<![A-Za-z0-9_/])trailer(?![A-Za-z0-9_])", cleaned_tail))
     if not trailer_matches:
         return None
