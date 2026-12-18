@@ -1,0 +1,1 @@
+{"name":"zhijing","private":true,"version":"0.0.0","scripts":{"test":"node --test tests/prototype.test.cjs"},"devDependencies":{"playwright-core":"1.66.1"}}

@@ -1,0 +1,33 @@
+name: Checks
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  prototype:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check patch and private file paths
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          git diff --check "$BASE" HEAD
+          if git -c core.quotePath=false ls-files | grep -Ei '(^|/)(uploads|private|资料)/|(^|/)\.env($|\.(local|production|development|test)$)|\.(pdf|docx?|xlsx?|pptx?|pem|key|sqlite3?|db|epub)$'; then
+            echo "Remove private files from the index."
+            exit 1
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm test
+        env:
+          BROWSER_PATH: /usr/bin/google-chrome
