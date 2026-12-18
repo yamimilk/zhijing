@@ -43,7 +43,7 @@ test('移动版联调', async t => {
   await fits();
   const click = text => page.getByText(text, { exact: true }).first().click();
   if (process.env.PREVIEW) await page.screenshot({ path: '.preview/web.png' });
-  for (const tab of ['题库', '复习', '统计', '练习']) {
+  for (const tab of ['题库', '复习', '审核', '统计', '练习']) {
     await page.locator('nav').getByText(tab, { exact: true }).click();
     await fits();
   }
@@ -172,6 +172,28 @@ test('移动版联调', async t => {
   assert.equal(meAfterStale.body.user.username, 'mobile_bob');
   const bobAfterStale = await page.locator('.hero-banner').innerText();
   assert.match(bobAfterStale, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
+
+  // P3-2 审核工作台端到端流程：建个人项目 -> 录原文 -> 规则抽题 -> 审核发布 -> 进入练习作答并核对原文
+  await page.locator('nav').getByText('审核', { exact: true }).click();
+  await fits();
+  await page.locator('input[name="newProjectTitle"]').fill('合成法规自测');
+  await page.getByRole('button', { name: '新建项目' }).click();
+  await page.getByText('已创建个人项目「合成法规自测」').waitFor();
+  await page.locator('input[name="chapterTitle"]').fill('期限规则');
+  await page.locator('textarea[name="passageContent"]').fill('普通申请应在收到通知后7日内提交。');
+  await page.getByRole('button', { name: '保存原文片段' }).click();
+  await page.getByRole('button', { name: '规则抽取候选' }).first().click();
+  await page.getByRole('button', { name: '通过发布' }).first().click();
+  await page.getByRole('button', { name: /去练习\s*\(1\)/ }).click();
+  await page.locator('.hero-banner').getByText('合成法规自测').waitFor();
+  await page.locator('.demo-badge').getByText('个人项目').waitFor();
+  await fits();
+  await click('继续练习');
+  await page.locator('input').first().fill('7日');
+  await click('提交答案');
+  await page.getByText('回答正确').waitFor();
+  await click('查看原文');
+  await page.locator('.source-panel').getByText(/收到通知后7日内提交/).waitFor();
 
   assert.deepEqual(errors, []);
 });
