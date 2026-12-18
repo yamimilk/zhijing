@@ -180,10 +180,15 @@ test('移动版联调', async t => {
   await page.getByRole('button', { name: '新建项目' }).click();
   await page.getByText('已创建个人项目「合成法规自测」').waitFor();
   await page.locator('input[name="chapterTitle"]').fill('期限规则');
-  await page.locator('textarea[name="passageContent"]').fill('普通申请应在收到通知后7日内提交。');
+  await page.locator('textarea[name="passageContent"]').fill('😀普通申请应在收到通知后7日内提交。');
   await page.getByRole('button', { name: '保存原文片段' }).click();
+  // 手工圈选含 emoji 前缀的原文，验证 Unicode 码点偏移精确回读“普通申请”而非偏移错位
+  await page.locator('input[name="manualKeypoint"]').fill('适用对象');
+  await page.locator('input[name="manualAnswerText"]').fill('普通申请');
+  await page.getByRole('button', { name: '生成并提交待审核' }).click();
+  await page.locator('.studio-highlight').getByText('普通申请', { exact: true }).waitFor();
   await page.getByRole('button', { name: '规则抽取候选' }).first().click();
-  await page.getByRole('button', { name: '通过发布' }).first().click();
+  await page.locator('.studio-item', { has: page.locator('.studio-highlight', { hasText: '7日' }) }).getByRole('button', { name: '通过发布' }).click();
   await page.getByRole('button', { name: /去练习\s*\(1\)/ }).click();
   await page.locator('.hero-banner').getByText('合成法规自测').waitFor();
   await page.locator('.demo-badge').getByText('个人项目').waitFor();

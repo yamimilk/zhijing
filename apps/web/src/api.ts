@@ -257,7 +257,7 @@ export function createReviewQuestion(
 export function transitionReviewQuestion(
   projectId: string,
   questionId: string,
-  payload: { action: string; note?: string },
+  payload: { action: string; note?: string; expectedVersion?: number },
 ): Promise<ReviewQuestionItem> {
   return requestJson<ReviewQuestionItem>(
     `/api/workspace/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/transition`,

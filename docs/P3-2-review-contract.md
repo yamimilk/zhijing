@@ -15,9 +15,9 @@
 无论手工建题、规则抽取、修订或审核发布，均强制通过服务端程序检查（人工与审核流不可绕过）：
 1. 关联 `source_passages` 必须归属当前 `user_id` 且属于同一 `project_id`（跨用户/跨项目统一 `404`）。
 2. `0 <= start_offset < end_offset <= len(source_content)`，且起止位置为严格整数。
-3. `answer = source_content[start_offset:end_offset]` 非空且无首尾空白；剩余上下文 `len((before + after).strip()) >= 4`。
-4. 逐字回读：`before + answer + after == source_content`。
-5. 发布额外门禁：若关联原文 `has_conflict == True`，严禁通过发布（返回 `400`）；标记冲突时原子自动挂起依赖的 `approved`/`pending_review` 题目并写审计日志。
+3. `answer = source_content[start_offset:end_offset]` 非空、无首尾空白且长度不超过 `8192`（与练习提交接口一致）；剩余上下文 `len((before + after).strip()) >= 4`。
+4. 逐字回读：`before + answer + after == source_content`（前后端统一按 Unicode 码点计数偏移，兼容表情符号与增补平面字符）。
+5. 发布额外门禁：若关联原文 `has_conflict == True`，严禁通过发布（返回 `400`）；标记冲突与状态流转按统一锁序（`source_passages -> review_questions`）行锁串行执行，支持 `expectedVersion` 乐观锁防并发误发布（版本变化返回 `409`）。
 6. 规则抽取若在原文中未命中可唯一回读的考点证据，返回 `created: []` 与明确 `gapReason`（停止出题）。
 
 ## 3. 审核状态机与接口清单

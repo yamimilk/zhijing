@@ -55,6 +55,25 @@ def test_programmatic_evidence_verification_gate(make_client):
         400,
     )
 
+    # Answer exceeding practice API limit (8192 chars) is rejected at evidence gate
+    long_content = "前缀上下文" + ("甲" * 8193) + "后缀上下文"
+    long_passage = alice.post(
+        f"/api/workspace/projects/{pid}/passages",
+        json={"chapterTitle": "超长", "content": long_content},
+    ).json()
+    _assert_error(
+        alice.post(
+            f"/api/workspace/projects/{pid}/questions",
+            json={
+                "passageId": long_passage["id"],
+                "keypointTitle": "超长答案",
+                "startOffset": 5,
+                "endOffset": 5 + 8193,
+            },
+        ),
+        400,
+    )
+
 
 def test_rule_extraction_and_gap_stop(make_client):
     alice = make_client("rev_extract", "password123")
@@ -252,9 +271,19 @@ def test_revise_bumps_version_preserves_star_resets_answer(make_client):
     assert rev.json()["status"] == "pending_review"
     assert alice.get(f"/api/projects/{pid}").json()["questions"] == []
 
-    # Re-approve v2 -> star is preserved while done/wrong reset for v2
+    # Stale approval referencing old version=1 MUST be rejected with 409
+    _assert_error(
+        alice.post(
+            f"/api/workspace/projects/{pid}/questions/{qid}/transition",
+            json={"action": "approve", "expectedVersion": 1},
+        ),
+        409,
+    )
+
+    # Re-approve v2 with matching expectedVersion=2 -> star is preserved while done/wrong reset for v2
     assert alice.post(
-        f"/api/workspace/projects/{pid}/questions/{qid}/transition", json={"action": "approve"}
+        f"/api/workspace/projects/{pid}/questions/{qid}/transition",
+        json={"action": "approve", "expectedVersion": 2},
     ).status_code == 200
     q_live = alice.get(f"/api/projects/{pid}").json()["questions"][0]
     assert (q_live["version"], q_live["done"], q_live["wrong"], q_live["star"]) == (2, False, False, True)

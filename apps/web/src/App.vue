@@ -647,6 +647,37 @@ async function handleOpenPracticeForProject(projectId: string): Promise<void> {
   await loadInitial()
 }
 
+async function refreshProjectsSilently(): Promise<void> {
+  if (!currentUser.value) return
+  const sessionSeq = authSessionSeq
+  const signal = sessionAbortController?.signal
+  try {
+    const list = await fetchProjects(signal)
+    if (sessionSeq !== authSessionSeq) return
+    projects.value = list
+    const targetId =
+      selectedProjectId.value &&
+      list.some((item) => item.id === selectedProjectId.value)
+        ? selectedProjectId.value
+        : list[0]?.id ?? ''
+    selectedProjectId.value = targetId
+    if (targetId) {
+      const seq = ++detailRequestSeq
+      const detail = await fetchProjectDetail(targetId, signal)
+      if (sessionSeq !== authSessionSeq || seq !== detailRequestSeq) return
+      projectDetail.value = detail
+      syncProjectSummaryFromDetail()
+    } else {
+      projectDetail.value = null
+    }
+  } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
+    if (isUnauthorizedError(err)) {
+      handleUnauthorized(getErrorMessage(err), sessionSeq)
+    }
+  }
+}
+
 function resetBankFilters(): void {
   bankQuery.value = ''
   bankChapterId.value = 'all'
@@ -1316,7 +1347,7 @@ onMounted(() => {
         v-else-if="activeTab === 'studio'"
         :key="`studio-${currentUser.id}`"
         @unauthorized="handleUnauthorized"
-        @projects-changed="void loadInitial()"
+        @projects-changed="void refreshProjectsSilently()"
         @open-practice="handleOpenPracticeForProject"
       />
 

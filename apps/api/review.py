@@ -3,6 +3,7 @@ import re
 import uuid
 
 MIN_CONTEXT_CHARS = 4
+MAX_ANSWER_LENGTH = 8192
 
 ALLOWED_TRANSITIONS = {
     ("draft", "submit"): "pending_review",
@@ -110,6 +111,8 @@ def verify_cloze_evidence(
         reasons.append("挖空答案不能为空白字符")
     elif answer != answer.strip():
         reasons.append("挖空区间不应包含首尾空白字符")
+    elif len(answer) > MAX_ANSWER_LENGTH:
+        reasons.append(f"挖空答案长度不能超过 {MAX_ANSWER_LENGTH} 个字符")
 
     if len((before + after).strip()) < MIN_CONTEXT_CHARS:
         reasons.append("原文上下文不足，题面无法独立理解")

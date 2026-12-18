@@ -116,11 +116,14 @@ const manualMatchInfo = computed(() => {
       endOffset: -1,
     }
   }
+  const startCodePoint = Array.from(passage.content.slice(0, first)).length
+  const answerCodePoints = Array.from(answer).length
+  const endCodePoint = startCodePoint + answerCodePoints
   return {
     valid: true,
-    message: `已唯一回读原文区间 [${first}, ${first + answer.length})`,
-    startOffset: first,
-    endOffset: first + answer.length,
+    message: `已唯一回读原文区间 [${startCodePoint}, ${endCodePoint})`,
+    startOffset: startCodePoint,
+    endOffset: endCodePoint,
   }
 })
 
@@ -137,6 +140,10 @@ async function loadDetail(pid: string): Promise<void> {
   const seq = ++loadSeq
   controller?.abort()
   controller = new AbortController()
+  if (detail.value?.project.id !== pid) {
+    detail.value = null
+    manualPassageId.value = ''
+  }
   loadingDetail.value = true
   studioError.value = null
   try {
@@ -153,6 +160,8 @@ async function loadDetail(pid: string): Promise<void> {
     }
   } catch (err: unknown) {
     if (seq !== loadSeq) return
+    detail.value = null
+    manualPassageId.value = ''
     handleError(err, '审核工作台数据加载失败')
   } finally {
     if (seq === loadSeq) {
@@ -215,7 +224,7 @@ async function handleCreateProject(): Promise<void> {
 }
 
 async function handleCreatePassage(): Promise<void> {
-  const pid = selectedProjectId.value
+  const pid = detail.value?.project.id
   if (!pid || busy.value) return
   const chapter = chapterTitle.value.trim()
   const content = passageContent.value.trim()
@@ -246,7 +255,7 @@ async function handleCreatePassage(): Promise<void> {
 }
 
 async function handleExtract(passage: SourcePassageItem): Promise<void> {
-  const pid = selectedProjectId.value
+  const pid = detail.value?.project.id
   if (!pid || busy.value) return
   busy.value = true
   studioError.value = null
@@ -267,7 +276,7 @@ async function handleExtract(passage: SourcePassageItem): Promise<void> {
 }
 
 async function handleToggleConflict(passage: SourcePassageItem): Promise<void> {
-  const pid = selectedProjectId.value
+  const pid = detail.value?.project.id
   if (!pid || busy.value) return
   busy.value = true
   studioError.value = null
@@ -291,7 +300,7 @@ async function handleToggleConflict(passage: SourcePassageItem): Promise<void> {
 }
 
 async function handleDeletePassage(passage: SourcePassageItem): Promise<void> {
-  const pid = selectedProjectId.value
+  const pid = detail.value?.project.id
   if (!pid || busy.value) return
   busy.value = true
   studioError.value = null
@@ -309,7 +318,7 @@ async function handleDeletePassage(passage: SourcePassageItem): Promise<void> {
 }
 
 async function handleCreateManualQuestion(): Promise<void> {
-  const pid = selectedProjectId.value
+  const pid = detail.value?.project.id
   const match = manualMatchInfo.value
   if (!pid || !manualPassageId.value || !match.valid || busy.value) return
   const keypoint = manualKeypoint.value.trim()
@@ -345,14 +354,18 @@ async function handleTransition(
   question: ReviewQuestionItem,
   action: 'submit' | 'approve' | 'reject' | 'suspend' | 'reopen',
 ): Promise<void> {
-  const pid = selectedProjectId.value
+  const pid = detail.value?.project.id
   if (!pid || busy.value) return
   busy.value = true
   studioError.value = null
   studioNotice.value = null
   try {
     const note = (noteByQuestion.value[question.id] ?? '').trim()
-    const updated = await transitionReviewQuestion(pid, question.id, { action, note })
+    const updated = await transitionReviewQuestion(pid, question.id, {
+      action,
+      note,
+      expectedVersion: question.version,
+    })
     noteByQuestion.value[question.id] = ''
     studioNotice.value = `题目「${updated.keypointTitle}」状态已更新为：${STATUS_LABELS[updated.status]}`
     await loadDetail(pid)

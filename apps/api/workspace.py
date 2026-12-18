@@ -60,6 +60,7 @@ class ReviseQuestionRequest(BaseModel):
 class TransitionRequest(BaseModel):
     action: StrictStr = Field(max_length=32)
     note: StrictStr = Field(default="", max_length=500)
+    expectedVersion: StrictInt | None = None
 
 
 def _non_empty(value: str, label: str, max_len: int) -> str:
@@ -427,7 +428,19 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         now = now_utc()
         suspended_count = 0
         with engine.begin() as conn:
-            _get_owned_passage(conn, user["id"], pid, sid)
+            passage = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == sid,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if passage is None:
+                raise HTTPException(404, "原文片段不存在")
             conn.execute(
                 sa.update(source_passages)
                 .where(
@@ -441,13 +454,15 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             )
             if body.hasConflict:
                 affected = conn.execute(
-                    sa.select(review_questions).where(
+                    sa.select(review_questions)
+                    .where(
                         sa.and_(
                             review_questions.c.passage_id == sid,
                             review_questions.c.user_id == user["id"],
                             review_questions.c.status.in_(["approved", "pending_review"]),
                         )
                     )
+                    .with_for_update()
                 ).fetchall()
                 suspend_note = note or "关联原文标记为存在冲突，已自动挂起"
                 for q in affected:
@@ -657,18 +672,43 @@ def build_workspace_router(engine, require_user) -> APIRouter:
     ):
         now = now_utc()
         with engine.begin() as conn:
-            q_row = conn.execute(
-                sa.select(review_questions).where(
+            passage_id = conn.scalar(
+                sa.select(review_questions.c.passage_id).where(
                     sa.and_(
                         review_questions.c.id == qid,
                         review_questions.c.project_id == pid,
                         review_questions.c.user_id == user["id"],
                     )
                 )
+            )
+            if passage_id is None:
+                raise HTTPException(404, "审核题目不存在")
+            passage = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == passage_id,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if passage is None:
+                raise HTTPException(404, "原文片段不存在")
+            q_row = conn.execute(
+                sa.select(review_questions)
+                .where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.project_id == pid,
+                        review_questions.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
             ).first()
             if q_row is None:
                 raise HTTPException(404, "审核题目不存在")
-            passage = _get_owned_passage(conn, user["id"], pid, q_row.passage_id)
             next_start = q_row.start_offset if body.startOffset is None else body.startOffset
             next_end = q_row.end_offset if body.endOffset is None else body.endOffset
             next_title = (
@@ -732,21 +772,48 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         note = body.note.strip()
         now = now_utc()
         with engine.begin() as conn:
-            q_row = conn.execute(
-                sa.select(review_questions).where(
+            passage_id = conn.scalar(
+                sa.select(review_questions.c.passage_id).where(
                     sa.and_(
                         review_questions.c.id == qid,
                         review_questions.c.project_id == pid,
                         review_questions.c.user_id == user["id"],
                     )
                 )
+            )
+            if passage_id is None:
+                raise HTTPException(404, "审核题目不存在")
+            passage = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == passage_id,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if passage is None:
+                raise HTTPException(404, "原文片段不存在")
+            q_row = conn.execute(
+                sa.select(review_questions)
+                .where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.project_id == pid,
+                        review_questions.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
             ).first()
             if q_row is None:
                 raise HTTPException(404, "审核题目不存在")
+            if body.expectedVersion is not None and q_row.version != body.expectedVersion:
+                raise HTTPException(409, "题目版本已变更，请刷新后复核")
             target_status = ALLOWED_TRANSITIONS.get((q_row.status, action))
             if target_status is None:
                 raise HTTPException(400, f"当前状态（{q_row.status}）不允许执行操作：{action}")
-            passage = _get_owned_passage(conn, user["id"], pid, q_row.passage_id)
             check = verify_cloze_evidence(
                 passage.content,
                 q_row.start_offset,
@@ -758,11 +825,19 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 raise HTTPException(400, "发布校验未通过：" + "；".join(check["blockReasons"]))
             if action in {"submit", "reopen"} and not check["evidenceOk"]:
                 raise HTTPException(400, "原文证据校验未通过：" + "；".join(check["blockReasons"]))
-            conn.execute(
+            res = conn.execute(
                 sa.update(review_questions)
-                .where(review_questions.c.id == qid)
+                .where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.version == q_row.version,
+                        review_questions.c.status == q_row.status,
+                    )
+                )
                 .values(status=target_status, review_note=note, updated_at=now)
             )
+            if res.rowcount != 1:
+                raise HTTPException(409, "题目状态已被其他请求更新，请刷新后重试")
             conn.execute(
                 insert(review_audit_logs).values(
                     id=new_audit_id(),
