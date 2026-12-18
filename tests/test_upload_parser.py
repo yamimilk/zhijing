@@ -321,6 +321,22 @@ def test_upload_pdf_page_tree_encoding_and_validation_guards(make_client):
     assert r_wsf.json()["document"]["parseStatus"] == "parsed"
     assert "数组过滤器测试文本" in r_wsf.json()["passages"][0]["content"]
 
+    # Page text mentioning "/Type /XRef", nested trailer dict with decoy /Root, and trailing "% trailer" comment
+    tricky_stream = b"BT /F1 12 Tf (example /Type /XRef text) Tj ET"
+    tricky_pdf = (
+        b"%PDF-1.7\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+        b"4 0 obj\n<< /Length " + str(len(tricky_stream)).encode("ascii") + b" >>\nstream\n"
+        + tricky_stream + b"\nendstream\nendobj\n"
+        b"trailer\n<< /Custom << /Root 99 0 R /Version 1 >> /Root 1 0 R >>\n% trailer comment\n%%EOF\n"
+    )
+    r_tricky = alice.post(f"/api/workspace/projects/{pid}/documents?filename=tricky.pdf", content=tricky_pdf)
+    assert r_tricky.status_code == 201, r_tricky.text
+    assert r_tricky.json()["document"]["parseStatus"] == "parsed"
+    assert "example /Type /XRef text" in r_tricky.json()["passages"][0]["content"]
+
     # Encrypted PDF isolated as failed
     enc_pdf = _make_pdf_pages([], encrypted=True)
     r_enc = alice.post(f"/api/workspace/projects/{pid}/documents?filename=locked.pdf", content=enc_pdf)

@@ -450,26 +450,110 @@ def _decompress_bounded(raw: bytes, max_bytes: int) -> tuple[bytes | None, bool]
     return out, False
 
 
+def _has_xref_stream_object(objects: dict[int, bytes]) -> bool:
+    for body in objects.values():
+        sm = _PDF_STREAM_IN_OBJ_RE.search(body)
+        if not sm:
+            continue
+        dict_header = body[: sm.start()]
+        if re.search(rb"/Type\s*/XRef\b", dict_header):
+            return True
+    return False
+
+
+def _strip_pdf_comments(buf: bytes) -> bytes:
+    """Strip PDF %... comments while preserving (...) string literals."""
+    out = bytearray()
+    i = 0
+    n = len(buf)
+    paren_depth = 0
+    while i < n:
+        ch = buf[i]
+        if paren_depth > 0:
+            out.append(ch)
+            if ch == ord("\\") and i + 1 < n:
+                out.append(buf[i + 1])
+                i += 2
+                continue
+            if ch == ord("("):
+                paren_depth += 1
+            elif ch == ord(")"):
+                paren_depth -= 1
+            i += 1
+        elif ch == ord("("):
+            paren_depth = 1
+            out.append(ch)
+            i += 1
+        elif ch == ord("%"):
+            while i < n and buf[i] not in (10, 13):
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return bytes(out)
+
+
+def _extract_top_level_pdf_dict(tail: bytes, start_idx: int, max_scan: int = 4096) -> bytes | None:
+    """Extract only top-level bytes (depth == 1) of a PDF << ... >> dictionary."""
+    limit = min(len(tail), start_idx + max_scan)
+    if start_idx + 2 > limit or tail[start_idx : start_idx + 2] != b"<<":
+        return None
+    i = start_idx + 2
+    depth = 1
+    paren_depth = 0
+    top = bytearray()
+    while i < limit and depth > 0:
+        ch = tail[i]
+        if paren_depth > 0:
+            if ch == ord("\\") and i + 1 < limit:
+                i += 2
+                continue
+            if ch == ord("("):
+                paren_depth += 1
+            elif ch == ord(")"):
+                paren_depth -= 1
+            i += 1
+            continue
+        if ch == ord("("):
+            paren_depth = 1
+            i += 1
+            continue
+        if i + 1 < limit and tail[i : i + 2] == b"<<":
+            depth += 1
+            i += 2
+            continue
+        if i + 1 < limit and tail[i : i + 2] == b">>":
+            depth -= 1
+            i += 2
+            if depth == 1:
+                top.append(32)
+            continue
+        if depth == 1:
+            top.append(ch)
+        i += 1
+    return bytes(top) if depth == 0 else None
+
+
 def _resolve_pdf_page_order(data: bytes, objects: dict[int, bytes]) -> list[int] | None:
     """Resolve ordered /Type /Page objects strictly from the final revision's trailer /Root."""
-    # Reject PDFs containing XRef streams so we never fall back to a stale earlier trailer
-    if re.search(rb"/Type\s*/XRef\b", data):
+    if _has_xref_stream_object(objects):
         return None
-    trailer_pos = data.rfind(b"trailer")
-    if trailer_pos < 0:
+    last_endobj = data.rfind(b"endobj")
+    if last_endobj < 0:
         return None
-    tail = data[trailer_pos + len(b"trailer") :]
-    # Ensure no newer object revision appears after the last trailer
-    if re.search(rb"\bendobj\b", tail):
+    post_obj_tail = data[last_endobj + len(b"endobj") :]
+    if len(post_obj_tail) > 16384:
+        post_obj_tail = post_obj_tail[-16384:]
+    cleaned_tail = _strip_pdf_comments(post_obj_tail)
+    trailer_matches = list(re.finditer(rb"(?<![A-Za-z0-9_/])trailer\s*<<", cleaned_tail))
+    if not trailer_matches:
         return None
-    dict_start = tail.find(b"<<")
-    if dict_start < 0 or dict_start > 128:
+    last_match = trailer_matches[-1]
+    dict_start = last_match.end() - 2
+    top_level = _extract_top_level_pdf_dict(cleaned_tail, dict_start)
+    if top_level is None:
         return None
-    dict_end = tail.find(b">>", dict_start + 2, dict_start + 4096)
-    if dict_end < 0:
-        return None
-    trailer_dict = tail[dict_start : dict_end + 2]
-    root_match = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", trailer_dict)
+    root_match = re.search(rb"/Root\s+(\d+)\s+\d+\s+R", top_level)
     if not root_match:
         return None
     catalog_num = int(root_match.group(1))
