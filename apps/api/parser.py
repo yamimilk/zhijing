@@ -15,6 +15,7 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
 MAX_PASSAGES_PER_DOC = 500
 MAX_PASSAGE_CHARS = 18000
+MAX_PDF_TREE_DEPTH = 64
 ALLOWED_EXTENSIONS = {".txt", ".md", ".markdown", ".docx", ".pdf"}
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -435,85 +436,100 @@ def _extract_pdf_text_from_stream(stream_bytes: bytes) -> tuple[list[str], bool]
     return pieces, False
 
 
-def _decompress_bounded(raw: bytes) -> bytes | None:
+def _decompress_bounded(raw: bytes, max_bytes: int) -> tuple[bytes | None, bool]:
+    """Returns (decompressed_bytes_or_none, exceeded_budget)."""
+    if max_bytes <= 0:
+        return None, True
     decomp = zlib.decompressobj()
     try:
-        out = decomp.decompress(raw, MAX_UNCOMPRESSED_BYTES + 1)
+        out = decomp.decompress(raw, max_bytes + 1)
     except zlib.error:
-        return None
-    if len(out) > MAX_UNCOMPRESSED_BYTES or decomp.unconsumed_tail:
-        return None
-    return out
+        return None, False
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        return None, True
+    return out, False
 
 
-def _resolve_pdf_page_order(objects: dict[int, bytes]) -> list[int] | None:
-    """Resolve ordered /Type /Page object numbers from the PDF page tree."""
-    pages_nodes = [
-        obj_num
-        for obj_num, body in objects.items()
-        if re.search(rb"/Type\s*/Pages\b", body)
+def _resolve_pdf_page_order(data: bytes, objects: dict[int, bytes]) -> list[int] | None:
+    """Resolve ordered /Type /Page objects from the latest trailer /Root Catalog -> /Pages tree."""
+    trailer_roots = [
+        int(m.group(1))
+        for m in re.finditer(rb"trailer\b.*?/Root\s+(\d+)\s+\d+\s+R", data, re.DOTALL)
     ]
-    if not pages_nodes:
+    if not trailer_roots:
         return None
-
-    # Find root Pages node (one without /Parent)
-    roots = [n for n in pages_nodes if not re.search(rb"/Parent\s+\d+\s+\d+\s+R", objects[n])]
-    root_num = roots[0] if roots else pages_nodes[0]
+    catalog_num = trailer_roots[-1]
+    catalog_body = objects.get(catalog_num)
+    if catalog_body is None or not re.search(rb"/Type\s*/Catalog\b", catalog_body):
+        return None
+    pages_match = re.search(rb"/Pages\s+(\d+)\s+\d+\s+R", catalog_body)
+    if not pages_match:
+        return None
+    root_num = int(pages_match.group(1))
 
     ordered_pages: list[int] = []
     visited: set[int] = set()
+    stack: list[tuple[int, int]] = [(root_num, 0)]
 
-    def walk(node_num: int) -> bool:
-        if node_num in visited or node_num not in objects:
-            return False
+    while stack:
+        node_num, depth = stack.pop()
+        if depth > MAX_PDF_TREE_DEPTH or node_num in visited or node_num not in objects:
+            return None
         visited.add(node_num)
         body = objects[node_num]
         if re.search(rb"/Type\s*/Pages\b", body):
             kids_match = re.search(rb"/Kids\s*\[(.*?)\]", body, re.DOTALL)
             if not kids_match:
-                return False
+                return None
             kids = [int(m.group(1)) for m in _PDF_REF_RE.finditer(kids_match.group(1))]
             if not kids:
-                return False
-            for kid in kids:
-                if not walk(kid):
-                    return False
-            return True
-        if re.search(rb"/Type\s*/Page\b", body):
+                return None
+            for kid in reversed(kids):
+                stack.append((kid, depth + 1))
+        elif re.search(rb"/Type\s*/Page\b", body):
             ordered_pages.append(node_num)
-            return True
-        return False
+        else:
+            return None
 
-    if not walk(root_num) or not ordered_pages:
-        return None
-    return ordered_pages
+    return ordered_pages if ordered_pages else None
 
 
-def _page_content_streams(page_body: bytes, objects: dict[int, bytes]) -> list[bytes]:
+def _page_content_refs(page_body: bytes) -> list[int]:
     m_arr = re.search(rb"/Contents\s*\[(.*?)\]", page_body, re.DOTALL)
     if m_arr:
-        refs = [int(r.group(1)) for r in _PDF_REF_RE.finditer(m_arr.group(1))]
-    else:
-        m_one = re.search(rb"/Contents\s+(\d+)\s+\d+\s+R", page_body)
-        refs = [int(m_one.group(1))] if m_one else []
+        return [int(r.group(1)) for r in _PDF_REF_RE.finditer(m_arr.group(1))]
+    m_one = re.search(rb"/Contents\s+(\d+)\s+\d+\s+R", page_body)
+    return [int(m_one.group(1))] if m_one else []
 
-    streams: list[bytes] = []
-    for ref in refs:
-        obj_body = objects.get(ref)
-        if obj_body is None:
-            continue
-        sm = _PDF_STREAM_IN_OBJ_RE.search(obj_body)
-        if not sm:
-            continue
-        raw_stream = sm.group(1)
-        header = obj_body[: sm.start()]
-        if b"/FlateDecode" in header:
-            decoded = _decompress_bounded(raw_stream)
-            if decoded is not None:
-                streams.append(decoded)
-        else:
-            streams.append(raw_stream)
-    return streams
+
+def _read_pdf_content_stream(
+    ref: int, objects: dict[int, bytes], remaining_budget: list[int]
+) -> tuple[bytes | None, str]:
+    """Read and decompress a single PDF content stream within document-wide cumulative budget."""
+    obj_body = objects.get(ref)
+    if obj_body is None:
+        return None, "引用内容流对象不存在"
+    sm = _PDF_STREAM_IN_OBJ_RE.search(obj_body)
+    if not sm:
+        return None, "内容流结构无效"
+    raw_stream = sm.group(1)
+    header = obj_body[: sm.start()]
+    filter_match = re.search(rb"/Filter\s*(/\w+|\[[^\]]*\])", header)
+    if filter_match:
+        filter_spec = filter_match.group(1)
+        if filter_spec not in {b"/FlateDecode", b"[/FlateDecode]", b"[ /FlateDecode ]"}:
+            return None, "包含未支持的流压缩过滤器"
+        decoded, exceeded = _decompress_bounded(raw_stream, remaining_budget[0])
+        if exceeded:
+            return None, "BUDGET_EXCEEDED"
+        if decoded is None:
+            return None, "Flate 压缩流损坏无法解压"
+        remaining_budget[0] -= len(decoded)
+        return decoded, ""
+    if len(raw_stream) > remaining_budget[0]:
+        return None, "BUDGET_EXCEEDED"
+    remaining_budget[0] -= len(raw_stream)
+    return raw_stream, ""
 
 
 def _parse_pdf(filename: str, data: bytes) -> dict:
@@ -533,21 +549,36 @@ def _parse_pdf(filename: str, data: bytes) -> dict:
         }
 
     objects = {int(m.group(1)): m.group(2) for m in _PDF_OBJ_RE.finditer(data)}
-    ordered_pages = _resolve_pdf_page_order(objects)
+    ordered_pages = _resolve_pdf_page_order(data, objects)
     if not ordered_pages:
         return {
             "status": "needs_review",
-            "error": "PDF 缺少可核验的页树（/Pages -> /Page）结构，无法保证页码定位准确，已隔离待人工核查或替换",
+            "error": "PDF 缺少可核验的 trailer /Root -> /Pages 页树结构或层级过深，已隔离待人工核查或替换",
             "passages": [],
         }
 
     passages: list[dict] = []
     truncated = False
+    remaining_budget = [MAX_UNCOMPRESSED_BYTES]
+
     for page_no, page_obj_num in enumerate(ordered_pages, start=1):
         page_body = objects[page_obj_num]
-        streams = _page_content_streams(page_body, objects)
+        refs = _page_content_refs(page_body)
         page_texts: list[str] = []
-        for stream_bytes in streams:
+        for ref in refs:
+            stream_bytes, err = _read_pdf_content_stream(ref, objects, remaining_budget)
+            if err == "BUDGET_EXCEEDED":
+                return {
+                    "status": "needs_review",
+                    "error": "PDF 累计解压体积超过安全上限（10 MB），已停止解析并隔离",
+                    "passages": [],
+                }
+            if err or stream_bytes is None:
+                return {
+                    "status": "needs_review",
+                    "error": f"PDF 第 {page_no} 页内容流读取失败（{err}），已隔离待人工核查或替换",
+                    "passages": [],
+                }
             texts, unreliable = _extract_pdf_text_from_stream(stream_bytes)
             if unreliable:
                 return {

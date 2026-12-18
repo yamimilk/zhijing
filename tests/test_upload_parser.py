@@ -98,7 +98,7 @@ def _make_pdf_pages(
         out.extend(f"{oid} 0 obj\n".encode("ascii"))
         out.extend(body)
         out.extend(b"\nendobj\n")
-    out.extend(b"%%EOF\n")
+    out.extend(b"trailer\n<< /Root 1 0 R >>\n%%EOF\n")
     return bytes(out)
 
 
@@ -230,6 +230,68 @@ def test_upload_pdf_page_tree_encoding_and_validation_guards(make_client):
     assert r_notree.status_code == 201
     assert r_notree.json()["document"]["parseStatus"] == "needs_review"
     assert r_notree.json()["passages"] == []
+
+    # Incremental PDF with obsolete /Pages tree MUST follow latest trailer /Root Catalog
+    inc_pdf = (
+        b"%PDF-1.7\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+        b"4 0 obj\n<< /Length 64 >>\nstream\n" + _pdf_utf16_stream("旧版废弃内容。") + b"\nendstream\nendobj\n"
+        b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+        b"10 0 obj\n<< /Type /Catalog /Pages 11 0 R >>\nendobj\n"
+        b"11 0 obj\n<< /Type /Pages /Kids [12 0 R] /Count 1 >>\nendobj\n"
+        b"12 0 obj\n<< /Type /Page /Parent 11 0 R /Contents 13 0 R >>\nendobj\n"
+        b"13 0 obj\n<< /Length 64 >>\nstream\n" + _pdf_utf16_stream("新版生效条款。") + b"\nendstream\nendobj\n"
+        b"trailer\n<< /Root 10 0 R >>\n%%EOF\n"
+    )
+    r_inc = alice.post(f"/api/workspace/projects/{pid}/documents?filename=incremental.pdf", content=inc_pdf)
+    assert r_inc.status_code == 201, r_inc.text
+    assert r_inc.json()["document"]["parseStatus"] == "parsed"
+    assert "新版生效条款" in r_inc.json()["passages"][0]["content"]
+    assert "旧版废弃" not in r_inc.json()["passages"][0]["content"]
+
+    # Broken content stream on page 2 MUST NOT yield partial "parsed" success
+    broken_stream_pdf = (
+        b"%PDF-1.7\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n"
+        b"4 0 obj\n<< /Length 64 >>\nstream\n" + _pdf_utf16_stream("第一页正常文本。") + b"\nendstream\nendobj\n"
+        b"5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 99 0 R >>\nendobj\n"
+        b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+    r_broken = alice.post(f"/api/workspace/projects/{pid}/documents?filename=broken_stream.pdf", content=broken_stream_pdf)
+    assert r_broken.status_code == 201
+    assert r_broken.json()["document"]["parseStatus"] == "needs_review"
+    assert r_broken.json()["passages"] == []
+
+    # Repeated compressed stream exceeding cumulative 10MB decompression budget is stopped & isolated
+    big_chunk = zlib.compress(b" " * (2 * 1024 * 1024))
+    refs_6x = b" ".join([b"4 0 R"] * 6)
+    bomb_pdf = (
+        b"%PDF-1.7\n"
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents [" + refs_6x + b"] >>\nendobj\n"
+        b"4 0 obj\n<< /Filter /FlateDecode /Length " + str(len(big_chunk)).encode("ascii") + b" >>\nstream\n"
+        + big_chunk + b"\nendstream\nendobj\n"
+        b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    )
+    r_bomb = alice.post(f"/api/workspace/projects/{pid}/documents?filename=bomb.pdf", content=bomb_pdf)
+    assert r_bomb.status_code == 201
+    assert r_bomb.json()["document"]["parseStatus"] == "needs_review"
+    assert "上限" in r_bomb.json()["document"]["parseError"]
+
+    # Deeply nested /Pages tree (>64 levels) does NOT raise RecursionError; isolated as needs_review
+    deep_objs = [b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"]
+    for i in range(2, 82):
+        deep_objs.append(f"{i} 0 obj\n<< /Type /Pages /Kids [{i + 1} 0 R] /Count 1 >>\nendobj\n".encode("ascii"))
+    deep_objs.append(b"82 0 obj\n<< /Type /Page /Parent 81 0 R >>\nendobj\n")
+    deep_pdf = b"%PDF-1.7\n" + b"".join(deep_objs) + b"trailer\n<< /Root 1 0 R >>\n%%EOF\n"
+    r_deep = alice.post(f"/api/workspace/projects/{pid}/documents?filename=deep.pdf", content=deep_pdf)
+    assert r_deep.status_code == 201
+    assert r_deep.json()["document"]["parseStatus"] == "needs_review"
 
     # Encrypted PDF isolated as failed
     enc_pdf = _make_pdf_pages([], encrypted=True)
