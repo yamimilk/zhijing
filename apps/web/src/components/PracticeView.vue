@@ -13,7 +13,7 @@ import {
   Trophy,
   XCircle,
 } from '@lucide/vue'
-import { getErrorMessage, submitQuestionAnswer } from '../api'
+import { getErrorMessage, isUnauthorizedError, submitQuestionAnswer } from '../api'
 import type { AnswerResponse, PracticeSession, QuestionItem } from '../types'
 
 interface SessionRecord {
@@ -37,6 +37,7 @@ const emit = defineEmits<{
   (e: 'retry-wrong', questionIds: string[]): void
   (e: 'restart'): void
   (e: 'submitting-change', submitting: boolean): void
+  (e: 'unauthorized', message: string): void
 }>()
 
 const totalCount = computed<number>(() => props.session.questionIds.length)
@@ -220,6 +221,10 @@ async function sendAnswer(rawAnswer: string): Promise<void> {
       props.session !== requestSession ||
       currentQuestionId.value !== requestQuestionId
     ) {
+      return
+    }
+    if (isUnauthorizedError(err)) {
+      emit('unauthorized', getErrorMessage(err, '登录状态已失效，请重新登录'))
       return
     }
     submitError.value = getErrorMessage(err, '提交失败，请重试')

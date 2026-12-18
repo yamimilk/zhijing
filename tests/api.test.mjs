@@ -5,13 +5,24 @@ let projectA;
 let projectB;
 let qA;
 let qB;
+let sessionCookie = "";
 
 const projectPath = (id) => `/api/projects/${encodeURIComponent(id)}`;
 const questionPath = (pid, qid) =>
   `${projectPath(pid)}/questions/${encodeURIComponent(qid)}`;
 
-async function call(path, { method = "GET", json, raw } = {}) {
+function extractCookie(res) {
+  const raw = res.headers.get("set-cookie");
+  if (!raw) return "";
+  const match = raw.match(/zhijing_session=([^;]+)/);
+  return match ? `zhijing_session=${match[1]}` : "";
+}
+
+async function call(path, { method = "GET", json, raw, cookie = sessionCookie } = {}) {
   const headers = {};
+  if (cookie) {
+    headers.cookie = cookie;
+  }
   const init = { method, headers };
   if (raw !== undefined) {
     headers["content-type"] = "application/json";
@@ -134,6 +145,22 @@ async function expectError(res, status) {
 }
 
 describe("API 黑盒契约（node:test + fetch）", () => {
+  it("未登录访问受保护接口返回 401；注册后获得隔离会话", async () => {
+    await expectError(await call("/api/projects", { cookie: "" }), 401);
+    await expectError(await call("/api/auth/me", { cookie: "" }), 401);
+
+    const reg = await call("/api/auth/register", {
+      method: "POST",
+      cookie: "",
+      json: { username: "blackbox_a", password: "password123", displayName: "黑盒甲" },
+    });
+    assert.equal(reg.status, 201);
+    sessionCookie = extractCookie(reg);
+    assert.ok(sessionCookie.startsWith("zhijing_session="), "注册应下发会话 Cookie");
+    const regBody = await jsonOf(reg);
+    assert.equal(regBody.user.username, "blackbox_a");
+  });
+
   it("暴露两个合成项目：ID/字段/类型完整，列表与详情一致", async () => {
     const rows = await getProjects();
     assert.ok(rows.length >= 2, "应至少有两个合成项目");
@@ -385,5 +412,25 @@ describe("API 黑盒契约（node:test + fetch）", () => {
     assert.deepEqual(await getProject(projectA.id), beforeA);
     assert.deepEqual(await getProject(projectB.id), beforeB);
     assert.deepEqual(await getProjects(), beforeRows);
+  });
+
+  it("多用户隔离：第二个账号看不到第一个账号的练习与收藏进度", async () => {
+    const regB = await call("/api/auth/register", {
+      method: "POST",
+      cookie: "",
+      json: { username: "blackbox_b", password: "password123", displayName: "黑盒乙" },
+    });
+    assert.equal(regB.status, 201);
+    const cookieB = extractCookie(regB);
+    assert.ok(cookieB && cookieB !== sessionCookie);
+
+    const resProjectsB = await call("/api/projects", { cookie: cookieB });
+    assert.equal(resProjectsB.status, 200);
+    const rowsB = await jsonOf(resProjectsB);
+    for (const row of rowsB) {
+      assert.equal(row.done, 0);
+      assert.equal(row.wrong, 0);
+      assert.equal(row.star, 0);
+    }
   });
 });

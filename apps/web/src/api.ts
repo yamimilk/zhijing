@@ -1,5 +1,6 @@
 import type {
   AnswerResponse,
+  AuthSessionResponse,
   ProjectDetail,
   ProjectSummary,
   StarResponse,
@@ -15,6 +16,14 @@ export class ApiError extends Error {
   }
 }
 
+export function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401
+}
+
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError'
+}
+
 interface ErrorPayload {
   error?: unknown
 }
@@ -27,8 +36,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     if (init?.body !== undefined && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json')
     }
-    response = await fetch(url, { ...init, headers })
-  } catch {
+    response = await fetch(url, { credentials: 'same-origin', ...init, headers })
+  } catch (err: unknown) {
+    if (isAbortError(err)) {
+      throw err
+    }
     throw new ApiError('网络连接失败，请检查服务是否启动后重试')
   }
 
@@ -67,13 +79,48 @@ export function getErrorMessage(err: unknown, fallback = '加载失败，请重�
   return fallback
 }
 
-export function fetchProjects(): Promise<ProjectSummary[]> {
-  return requestJson<ProjectSummary[]>('/api/projects')
+export function fetchCurrentUser(signal?: AbortSignal): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/me', { signal })
 }
 
-export function fetchProjectDetail(projectId: string): Promise<ProjectDetail> {
+export function registerAccount(payload: {
+  username: string
+  password: string
+  displayName?: string
+}): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function loginAccount(payload: {
+  username: string
+  password: string
+}): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function logoutAccount(): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>('/api/auth/logout', {
+    method: 'POST',
+  })
+}
+
+export function fetchProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+  return requestJson<ProjectSummary[]>('/api/projects', { signal })
+}
+
+export function fetchProjectDetail(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<ProjectDetail> {
   return requestJson<ProjectDetail>(
     `/api/projects/${encodeURIComponent(projectId)}`,
+    { signal },
   )
 }
 

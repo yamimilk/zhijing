@@ -10,20 +10,28 @@ import {
   ChevronRight,
   Layers,
   Library,
+  LogOut,
   RefreshCw,
   RotateCcw,
   Search,
   Shuffle,
   Star,
+  User,
 } from '@lucide/vue'
 import {
+  fetchCurrentUser,
   fetchProjectDetail,
   fetchProjects,
   getErrorMessage,
+  isAbortError,
+  isUnauthorizedError,
+  logoutAccount,
   updateQuestionStar,
 } from './api'
+import AuthView from './components/AuthView.vue'
 import PracticeView from './components/PracticeView.vue'
 import type {
+  AuthSessionResponse,
   BankStatusFilter,
   NavTab,
   PracticeMode,
@@ -32,10 +40,18 @@ import type {
   ProjectSummary,
   QuestionItem,
   ReviewFilter,
+  UserInfo,
 } from './types'
 
+const currentUser = ref<UserInfo | null>(null)
+const checkingAuth = ref<boolean>(true)
+const authNotice = ref<string | null>(null)
+const accountMenuOpen = ref<boolean>(false)
+const loggingOut = ref<boolean>(false)
+const pendingLogoutRetry = ref<boolean>(false)
+
 const projects = ref<ProjectSummary[]>([])
-const loadingProjects = ref<boolean>(true)
+const loadingProjects = ref<boolean>(false)
 const projectsError = ref<string | null>(null)
 
 const selectedProjectId = ref<string>('')
@@ -61,10 +77,15 @@ const submittingAnswer = ref<boolean>(false)
 const actionError = ref<string | null>(null)
 const pendingStarRetry = ref<{ questionId: string; targetStar: boolean } | null>(null)
 
+let authSessionSeq = 0
 let detailRequestSeq = 0
+let sessionAbortController: AbortController | null = null
 
 const isMutationPending = computed<boolean>(
-  () => Boolean(starringQuestionId.value) || submittingAnswer.value,
+  () =>
+    Boolean(starringQuestionId.value) ||
+    submittingAnswer.value ||
+    loggingOut.value,
 )
 
 const currentProjectSummary = computed<ProjectSummary | undefined>(() =>
@@ -204,36 +225,156 @@ function syncProjectSummaryFromDetail(): void {
   )
 }
 
+function resetAuthenticatedState(notice: string | null = null): void {
+  authSessionSeq += 1
+  detailRequestSeq += 1
+  sessionAbortController?.abort()
+  sessionAbortController = null
+  checkingAuth.value = false
+  currentUser.value = null
+  accountMenuOpen.value = false
+  projectMenuOpen.value = false
+  projects.value = []
+  loadingProjects.value = false
+  projectsError.value = null
+  selectedProjectId.value = ''
+  projectDetail.value = null
+  loadingDetail.value = false
+  detailError.value = null
+  activeTab.value = 'practice'
+  activeSession.value = null
+  bankQuery.value = ''
+  bankChapterId.value = 'all'
+  bankStatus.value = 'all'
+  reviewFilter.value = 'wrong'
+  starringQuestionId.value = null
+  submittingAnswer.value = false
+  pendingLogoutRetry.value = false
+  actionError.value = null
+  pendingStarRetry.value = null
+  authNotice.value = notice
+}
+
+function handleUnauthorized(
+  message = '登录状态已失效，请重新登录',
+  expectedSessionSeq?: number,
+): void {
+  if (
+    expectedSessionSeq !== undefined &&
+    expectedSessionSeq !== authSessionSeq
+  ) {
+    return
+  }
+  resetAuthenticatedState(message)
+}
+
+async function handleAuthenticated(session: AuthSessionResponse): Promise<void> {
+  resetAuthenticatedState(null)
+  sessionAbortController = new AbortController()
+  currentUser.value = session.user
+  await loadInitial()
+}
+
+async function checkInitialAuth(): Promise<void> {
+  checkingAuth.value = true
+  const sessionSeq = ++authSessionSeq
+  sessionAbortController?.abort()
+  const controller = new AbortController()
+  sessionAbortController = controller
+  try {
+    const session = await fetchCurrentUser(controller.signal)
+    if (sessionSeq !== authSessionSeq) return
+    currentUser.value = session.user
+    authNotice.value = null
+    await loadInitial()
+  } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
+    if (isUnauthorizedError(err)) {
+      resetAuthenticatedState(null)
+    } else {
+      resetAuthenticatedState(getErrorMessage(err, '无法连接服务端，请稍后重试'))
+    }
+  } finally {
+    if (sessionSeq === authSessionSeq) {
+      checkingAuth.value = false
+    }
+  }
+}
+
+function toggleAccountMenu(): void {
+  if (isMutationPending.value) return
+  projectMenuOpen.value = false
+  accountMenuOpen.value = !accountMenuOpen.value
+}
+
+async function handleLogout(): Promise<void> {
+  if (isMutationPending.value) return
+  const sessionSeq = authSessionSeq
+  loggingOut.value = true
+  accountMenuOpen.value = false
+  actionError.value = null
+  pendingStarRetry.value = null
+  pendingLogoutRetry.value = false
+  try {
+    await logoutAccount()
+    if (sessionSeq !== authSessionSeq) return
+    resetAuthenticatedState('已退出登录')
+  } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq) return
+    if (isUnauthorizedError(err)) {
+      resetAuthenticatedState('登录状态已失效，请重新登录')
+      return
+    }
+    actionError.value = `退出登录失败，当前会话可能仍然有效：${getErrorMessage(err, '请检查网络后重试')}`
+    pendingLogoutRetry.value = true
+  } finally {
+    loggingOut.value = false
+  }
+}
+
 async function loadProjectDetail(projectId: string): Promise<void> {
+  const sessionSeq = authSessionSeq
   const seq = ++detailRequestSeq
+  const signal = sessionAbortController?.signal
   loadingDetail.value = true
   detailError.value = null
   actionError.value = null
   pendingStarRetry.value = null
+  pendingLogoutRetry.value = false
 
   try {
-    const detail = await fetchProjectDetail(projectId)
-    if (seq !== detailRequestSeq) return
+    const detail = await fetchProjectDetail(projectId, signal)
+    if (sessionSeq !== authSessionSeq || seq !== detailRequestSeq) return
     projectDetail.value = detail
     syncProjectSummaryFromDetail()
   } catch (err: unknown) {
-    if (seq !== detailRequestSeq) return
+    if (sessionSeq !== authSessionSeq || seq !== detailRequestSeq || isAbortError(err)) {
+      return
+    }
+    if (isUnauthorizedError(err)) {
+      handleUnauthorized(getErrorMessage(err), sessionSeq)
+      return
+    }
     projectDetail.value = null
     detailError.value = getErrorMessage(err, '项目题目加载失败，请重试')
   } finally {
-    if (seq === detailRequestSeq) {
+    if (sessionSeq === authSessionSeq && seq === detailRequestSeq) {
       loadingDetail.value = false
     }
   }
 }
 
 async function loadInitial(): Promise<void> {
+  if (!currentUser.value) return
+  const sessionSeq = authSessionSeq
+  const signal = sessionAbortController?.signal
   loadingProjects.value = true
   projectsError.value = null
   detailError.value = null
 
   try {
-    const list = await fetchProjects()
+    const list = await fetchProjects(signal)
+    if (sessionSeq !== authSessionSeq) return
     projects.value = list
     const first = list[0]
     if (first) {
@@ -249,14 +390,22 @@ async function loadInitial(): Promise<void> {
       projectDetail.value = null
     }
   } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
+    if (isUnauthorizedError(err)) {
+      handleUnauthorized(getErrorMessage(err), sessionSeq)
+      return
+    }
     projectsError.value = getErrorMessage(err, '项目列表加载失败，请重试')
   } finally {
-    loadingProjects.value = false
+    if (sessionSeq === authSessionSeq) {
+      loadingProjects.value = false
+    }
   }
 }
 
 function toggleProjectMenu(): void {
   if (isMutationPending.value) return
+  accountMenuOpen.value = false
   projectMenuOpen.value = !projectMenuOpen.value
 }
 
@@ -426,6 +575,7 @@ async function applyStarToggle(
   const target = detail.questions.find((q) => q.id === questionId)
   if (!target) return
 
+  const requestSessionSeq = authSessionSeq
   const requestProjectId = detail.id
   const requestDetailSeq = detailRequestSeq
 
@@ -433,10 +583,12 @@ async function applyStarToggle(
   projectMenuOpen.value = false
   actionError.value = null
   pendingStarRetry.value = null
+  pendingLogoutRetry.value = false
 
   try {
     const result = await updateQuestionStar(requestProjectId, questionId, targetStar)
     if (
+      requestSessionSeq !== authSessionSeq ||
       requestDetailSeq !== detailRequestSeq ||
       projectDetail.value?.id !== requestProjectId
     ) {
@@ -450,15 +602,22 @@ async function applyStarToggle(
     syncProjectSummaryFromDetail()
   } catch (err: unknown) {
     if (
+      requestSessionSeq !== authSessionSeq ||
       requestDetailSeq !== detailRequestSeq ||
       projectDetail.value?.id !== requestProjectId
     ) {
       return
     }
+    if (isUnauthorizedError(err)) {
+      handleUnauthorized(getErrorMessage(err), requestSessionSeq)
+      return
+    }
     actionError.value = getErrorMessage(err, '收藏状态更新失败，请重试')
     pendingStarRetry.value = { questionId, targetStar }
   } finally {
-    starringQuestionId.value = null
+    if (requestSessionSeq === authSessionSeq) {
+      starringQuestionId.value = null
+    }
   }
 }
 
@@ -486,15 +645,16 @@ function resetBankFilters(): void {
 }
 
 onMounted(() => {
-  void loadInitial()
+  void checkInitialAuth()
 })
 </script>
 
 <template>
   <div class="app-shell">
-    <!-- Top bar: Project switcher & demo tag -->
+    <!-- Top bar: Project switcher, demo tag & account menu -->
     <header class="top-bar">
       <div
+        v-if="currentUser"
         class="project-switcher-wrap"
         @keydown.esc="projectMenuOpen = false"
       >
@@ -561,114 +721,199 @@ onMounted(() => {
         </div>
       </div>
 
-      <span class="demo-badge">
-        <span class="demo-dot" />
-        演示资料
-      </span>
+      <div v-else class="brand-pill">
+        <span class="brand-mark">知</span>
+        <span class="project-trigger-text">知径</span>
+      </div>
+
+      <div class="top-bar-right">
+        <span class="demo-badge">
+          <span class="demo-dot" />
+          演示资料
+        </span>
+
+        <div
+          v-if="currentUser"
+          class="account-menu-wrap"
+          @keydown.esc="accountMenuOpen = false"
+        >
+          <button
+            type="button"
+            class="account-trigger"
+            aria-haspopup="menu"
+            :aria-expanded="accountMenuOpen"
+            aria-label="账号与会话"
+            :disabled="isMutationPending"
+            @click="toggleAccountMenu"
+          >
+            <User :size="15" />
+            <span class="account-name">{{ currentUser.displayName }}</span>
+          </button>
+
+          <div
+            v-if="accountMenuOpen"
+            class="dropdown-backdrop"
+            @click="accountMenuOpen = false"
+          />
+          <div
+            v-if="accountMenuOpen"
+            class="account-menu"
+            role="menu"
+            aria-label="账号菜单"
+          >
+            <div class="account-menu-head">
+              <div class="account-menu-name">{{ currentUser.displayName }}</div>
+              <div class="account-menu-sub">@{{ currentUser.username }}</div>
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              class="account-menu-item danger"
+              :disabled="isMutationPending"
+              @click="handleLogout"
+            >
+              <LogOut :size="15" />
+              <span>退出登录</span>
+            </button>
+          </div>
+        </div>
+      </div>
     </header>
 
     <!-- Main scrollable body -->
-    <main class="page-body" :class="{ 'practice-mode': Boolean(activeSession) }">
-      <!-- Star/action error toast -->
-      <div v-if="actionError" class="inline-error" role="alert">
-        <span>{{ actionError }}</span>
-        <div style="display: flex; gap: 6px; flex-shrink: 0">
-          <button
-            v-if="pendingStarRetry"
-            type="button"
-            class="btn btn-secondary btn-sm"
-            @click="retryPendingStar"
-          >
-            重试
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            @click="actionError = null"
-          >
-            关闭
-          </button>
-        </div>
-      </div>
-
-      <!-- Loading initial projects -->
-      <div v-if="loadingProjects" class="card state-card">
+    <main
+      class="page-body"
+      :class="{ 'practice-mode': Boolean(activeSession) || !currentUser }"
+    >
+      <!-- Checking initial session -->
+      <div v-if="checkingAuth" class="card state-card">
         <div class="state-icon">
           <RefreshCw :size="22" class="spin" />
         </div>
-        <h2 class="state-title">正在加载题库...</h2>
-        <p class="state-desc">正在连接服务端获取项目与练习进度</p>
+        <h2 class="state-title">正在校验登录状态...</h2>
+        <p class="state-desc">正在连接服务端确认当前账号会话</p>
       </div>
 
-      <!-- Projects load failed -->
-      <div v-else-if="projectsError" class="card state-card" role="alert">
-        <div class="state-icon error">
-          <AlertCircle :size="24" />
-        </div>
-        <h2 class="state-title">项目加载失败</h2>
-        <p class="state-desc">{{ projectsError }}</p>
-        <button type="button" class="btn btn-primary" @click="loadInitial">
-          <RefreshCw :size="15" />
-          <span>重试</span>
-        </button>
-      </div>
-
-      <!-- Empty project list -->
-      <div v-else-if="projects.length === 0" class="card state-card">
-        <div class="state-icon">
-          <Layers :size="24" />
-        </div>
-        <h2 class="state-title">暂无刷题项目</h2>
-        <p class="state-desc">服务端当前未返回任何项目数据。</p>
-        <button type="button" class="btn btn-primary" @click="loadInitial">
-          <RefreshCw :size="15" />
-          <span>刷新重试</span>
-        </button>
-      </div>
-
-      <!-- Loading selected project detail -->
-      <div v-else-if="loadingDetail" class="card state-card">
-        <div class="state-icon">
-          <RefreshCw :size="22" class="spin" />
-        </div>
-        <h2 class="state-title">正在加载项目题目...</h2>
-        <p class="state-desc">
-          正在获取「{{ currentProjectSummary?.title ?? '当前项目' }}」的章节与题目
-        </p>
-      </div>
-
-      <!-- Project detail load failed -->
-      <div v-else-if="detailError || !projectDetail" class="card state-card" role="alert">
-        <div class="state-icon error">
-          <AlertCircle :size="24" />
-        </div>
-        <h2 class="state-title">题目加载失败</h2>
-        <p class="state-desc">{{ detailError || '未能获取项目详情，请重试' }}</p>
-        <button
-          type="button"
-          class="btn btn-primary"
-          @click="loadProjectDetail(selectedProjectId)"
-        >
-          <RefreshCw :size="15" />
-          <span>重试</span>
-        </button>
-      </div>
-
-      <!-- Active Practice Session -->
-      <PracticeView
-        v-else-if="activeSession"
-        :project-id="projectDetail.id"
-        :session="activeSession"
-        :questions-by-id="questionsById"
-        :chapters-by-id="chaptersById"
-        :starring-question-id="starringQuestionId"
-        @exit="handleExitPractice"
-        @answered="handleQuestionAnswered"
-        @toggle-star="handleToggleStar"
-        @retry-wrong="startWrongPractice"
-        @restart="restartCurrentSession"
-        @submitting-change="handleSubmittingChange"
+      <!-- Unauthenticated: Login / Register -->
+      <AuthView
+        v-else-if="!currentUser"
+        :notice="authNotice"
+        @authenticated="handleAuthenticated"
       />
+
+      <!-- Authenticated workspace -->
+      <template v-else>
+        <!-- Star/logout error toast -->
+        <div v-if="actionError" class="inline-error" role="alert">
+          <span>{{ actionError }}</span>
+          <div style="display: flex; gap: 6px; flex-shrink: 0">
+            <button
+              v-if="pendingLogoutRetry"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="isMutationPending"
+              @click="handleLogout"
+            >
+              重试退出
+            </button>
+            <button
+              v-else-if="pendingStarRetry"
+              type="button"
+              class="btn btn-secondary btn-sm"
+              @click="retryPendingStar"
+            >
+              重试
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              @click="actionError = null; pendingLogoutRetry = false"
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+
+        <!-- Loading initial projects -->
+        <div v-if="loadingProjects" class="card state-card">
+          <div class="state-icon">
+            <RefreshCw :size="22" class="spin" />
+          </div>
+          <h2 class="state-title">正在加载题库...</h2>
+          <p class="state-desc">正在连接服务端获取项目与练习进度</p>
+        </div>
+
+        <!-- Projects load failed -->
+        <div v-else-if="projectsError" class="card state-card" role="alert">
+          <div class="state-icon error">
+            <AlertCircle :size="24" />
+          </div>
+          <h2 class="state-title">项目加载失败</h2>
+          <p class="state-desc">{{ projectsError }}</p>
+          <button type="button" class="btn btn-primary" @click="loadInitial">
+            <RefreshCw :size="15" />
+            <span>重试</span>
+          </button>
+        </div>
+
+        <!-- Empty project list -->
+        <div v-else-if="projects.length === 0" class="card state-card">
+          <div class="state-icon">
+            <Layers :size="24" />
+          </div>
+          <h2 class="state-title">暂无刷题项目</h2>
+          <p class="state-desc">服务端当前未返回任何项目数据。</p>
+          <button type="button" class="btn btn-primary" @click="loadInitial">
+            <RefreshCw :size="15" />
+            <span>刷新重试</span>
+          </button>
+        </div>
+
+        <!-- Loading selected project detail -->
+        <div v-else-if="loadingDetail" class="card state-card">
+          <div class="state-icon">
+            <RefreshCw :size="22" class="spin" />
+          </div>
+          <h2 class="state-title">正在加载项目题目...</h2>
+          <p class="state-desc">
+            正在获取「{{ currentProjectSummary?.title ?? '当前项目' }}」的章节与题目
+          </p>
+        </div>
+
+        <!-- Project detail load failed -->
+        <div v-else-if="detailError || !projectDetail" class="card state-card" role="alert">
+          <div class="state-icon error">
+            <AlertCircle :size="24" />
+          </div>
+          <h2 class="state-title">题目加载失败</h2>
+          <p class="state-desc">{{ detailError || '未能获取项目详情，请重试' }}</p>
+          <button
+            type="button"
+            class="btn btn-primary"
+            @click="loadProjectDetail(selectedProjectId)"
+          >
+            <RefreshCw :size="15" />
+            <span>重试</span>
+          </button>
+        </div>
+
+        <!-- Active Practice Session -->
+        <PracticeView
+          v-else-if="activeSession"
+          :key="currentUser.id"
+          :project-id="projectDetail.id"
+          :session="activeSession"
+          :questions-by-id="questionsById"
+          :chapters-by-id="chaptersById"
+          :starring-question-id="starringQuestionId"
+          @exit="handleExitPractice"
+          @answered="handleQuestionAnswered"
+          @toggle-star="handleToggleStar"
+          @retry-wrong="startWrongPractice"
+          @restart="restartCurrentSession"
+          @submitting-change="handleSubmittingChange"
+          @unauthorized="handleUnauthorized"
+        />
 
       <!-- Tab 1: 练习 (首页) -->
       <template v-else-if="activeTab === 'practice'">
@@ -1159,11 +1404,12 @@ onMounted(() => {
           </div>
         </section>
       </template>
+      </template>
     </main>
 
     <!-- Bottom navigation: 练习 / 题库 / 复习 / 统计 -->
     <nav
-      v-if="!activeSession"
+      v-if="currentUser && !checkingAuth && !activeSession"
       class="bottom-nav"
       aria-label="主导航"
     >

@@ -28,6 +28,17 @@ test('移动版联调', async t => {
     }
   };
   await page.goto(web.resolvedUrls.local[0]);
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await fits();
+
+  // 注册第一个账号
+  await page.getByRole('tab', { name: '注册账号' }).click();
+  await page.locator('input[name="username"]').fill('mobile_alice');
+  await page.locator('input[name="displayName"]').fill('甲同学');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.locator('input[name="confirmPassword"]').fill('password123');
+  await page.getByRole('button', { name: '创建账号并进入' }).click();
+
   await page.getByText('系统架构设计师').first().waitFor();
   await fits();
   const click = text => page.getByText(text, { exact: true }).first().click();
@@ -44,6 +55,7 @@ test('移动版联调', async t => {
   await page.locator('.source-panel').getByText(/持久性/).waitFor();
   await fits();
   await page.reload();
+  await page.getByText('系统架构设计师').first().waitFor();
   await click('继续练习');
   await page.locator('input').first().fill('主键');
   await click('提交答案');
@@ -59,5 +71,107 @@ test('移动版联调', async t => {
     const summary = await page.locator('.hero-banner').innerText();
     assert.match(summary, title === '咖啡入门' ? /错题\s*0.*收藏\s*0/s : /错题\s*1.*收藏\s*1/s);
   }
+
+  // 退出失败（B4）：网络失败时提示会话可能仍有效，刷新后仍保持原账号登录
+  await page.route('**/api/auth/logout', route => route.abort('failed'));
+  await page.getByLabel('账号与会话').click();
+  await page.getByRole('menuitem', { name: '退出登录' }).click();
+  await page.getByText(/退出登录失败，当前会话可能仍然有效/).waitFor();
+  await page.getByRole('button', { name: '重试退出' }).waitFor();
+  await page.unroute('**/api/auth/logout');
+  await page.reload();
+  await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
+  const stillAliceSummary = await page.locator('.hero-banner').innerText();
+  assert.match(stillAliceSummary, /错题\s*1.*收藏\s*1/s);
+
+  // 正常退出并注册第二个账号，验证跨账号进度完全隔离
+  await page.getByLabel('账号与会话').click();
+  await page.getByRole('menuitem', { name: '退出登录' }).click();
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await page.getByRole('tab', { name: '注册账号' }).click();
+  await page.locator('input[name="username"]').fill('mobile_bob');
+  await page.locator('input[name="displayName"]').fill('乙同学');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.locator('input[name="confirmPassword"]').fill('password123');
+  await page.getByRole('button', { name: '创建账号并进入' }).click();
+  await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
+  await fits();
+  const bobSummary = await page.locator('.hero-banner').innerText();
+  assert.match(bobSummary, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
+
+  // 练习中会话过期（B3）：提交答案收到 401 后优雅回退登录页并可重新登录
+  await click('继续练习');
+  await page.route('**/answer', route =>
+    route.fulfill({
+      status: 401,
+      contentType: 'application/json',
+      body: JSON.stringify({ error: '登录状态已过期，请重新登录' }),
+    }),
+  );
+  await page.locator('input').first().fill('持久性');
+  await click('提交答案');
+  await page.getByText('登录状态已过期，请重新登录').waitFor();
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await page.unroute('**/answer');
+
+  // 跨账号切换迟到真实 401 响应与 Cookie 隔离防护（B3）
+  const stale401 = await fetch(`${process.env.TEST_API}/api/projects`, {
+    headers: { cookie: 'zhijing_session=expired_alice_token' },
+  });
+  assert.equal(stale401.status, 401);
+  assert.equal(stale401.headers.get('set-cookie'), null, '普通 401 不得下发删除 Cookie 响应头');
+  const stale401Body = await stale401.text();
+
+  let releaseStaleProjects;
+  const staleProjectsBlocked = new Promise(resolve => {
+    releaseStaleProjects = resolve;
+  });
+  let interceptedAlice = false;
+  await page.route('**/api/projects', async route => {
+    if (!interceptedAlice) {
+      interceptedAlice = true;
+      await staleProjectsBlocked;
+      try {
+        await route.fulfill({
+          status: stale401.status,
+          headers: Object.fromEntries(stale401.headers.entries()),
+          body: stale401Body,
+        });
+      } catch {
+        // Request was already aborted by AbortController on account switch
+      }
+      return;
+    }
+    await route.continue();
+  });
+
+  // 登录甲账号触发被挂起的 /api/projects，在返回前退出甲并登录乙
+  await page.locator('input[name="username"]').fill('mobile_alice');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.getByRole('button', { name: '登录' }).click();
+  await page.getByLabel('账号与会话').waitFor();
+  await page.getByLabel('账号与会话').click();
+  await page.getByRole('menuitem', { name: '退出登录' }).click();
+  await page.getByText('独立账号，进度隔离').waitFor();
+  await page.locator('input[name="username"]').fill('mobile_bob');
+  await page.locator('input[name="password"]').fill('password123');
+  await page.getByRole('button', { name: '登录' }).click();
+  await page.locator('.hero-banner').getByText('系统架构设计师').waitFor();
+
+  // 释放甲账号迟到的真实 401 响应，随后刷新页面核实乙账号 Cookie、/api/auth/me 与进度完好
+  releaseStaleProjects();
+  await page.waitForTimeout(150);
+  await page.unroute('**/api/projects');
+  await page.reload();
+  await page.locator('.account-name').getByText('乙同学').waitFor();
+  const meAfterStale = await page.evaluate(async () => {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+    return { status: res.status, body: await res.json() };
+  });
+  assert.equal(meAfterStale.status, 200);
+  assert.equal(meAfterStale.body.user.username, 'mobile_bob');
+  const bobAfterStale = await page.locator('.hero-banner').innerText();
+  assert.match(bobAfterStale, /已完成\s*0\s*\/\s*12.*错题\s*0.*收藏\s*0/s);
+
   assert.deepEqual(errors, []);
 });
