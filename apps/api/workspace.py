@@ -126,6 +126,8 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
             .select_from(
                 review_questions.join(
                     source_passages, review_questions.c.passage_id == source_passages.c.id
+                ).outerjoin(
+                    source_documents, source_passages.c.document_id == source_documents.c.id
                 )
             )
             .where(
@@ -134,6 +136,10 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
                     review_questions.c.project_id.in_(proj_ids),
                     review_questions.c.status == "approved",
                     source_passages.c.has_conflict.is_(False),
+                    sa.or_(
+                        source_passages.c.document_id.is_(None),
+                        source_passages.c.version == source_documents.c.version,
+                    ),
                 )
             )
             .order_by(review_questions.c.created_at.asc(), review_questions.c.id.asc())
@@ -218,7 +224,49 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             "updatedAt": _iso(row.updated_at),
         }
 
-    def _serialize_passage(row) -> dict:
+    def _lock_passage_with_doc(conn, user_id: str, pid: str, sid: str):
+        """Acquire locks in canonical order: source_documents -> source_passages."""
+        doc_id = conn.scalar(
+            sa.select(source_passages.c.document_id).where(
+                sa.and_(
+                    source_passages.c.id == sid,
+                    source_passages.c.project_id == pid,
+                    source_passages.c.user_id == user_id,
+                )
+            )
+        )
+        doc_version = None
+        if doc_id:
+            doc_version = conn.scalar(
+                sa.select(source_documents.c.version)
+                .where(
+                    sa.and_(
+                        source_documents.c.id == doc_id,
+                        source_documents.c.project_id == pid,
+                        source_documents.c.user_id == user_id,
+                    )
+                )
+                .with_for_update()
+            )
+        passage = conn.execute(
+            sa.select(source_passages)
+            .where(
+                sa.and_(
+                    source_passages.c.id == sid,
+                    source_passages.c.project_id == pid,
+                    source_passages.c.user_id == user_id,
+                )
+            )
+            .with_for_update()
+        ).first()
+        if passage is None:
+            raise HTTPException(404, "原文片段不存在")
+        superseded = bool(passage.document_id) and (
+            doc_version is None or passage.version < doc_version
+        )
+        return passage, superseded
+
+    def _serialize_passage(row, *, superseded: bool = False) -> dict:
         return {
             "id": row.id,
             "projectId": row.project_id,
@@ -227,19 +275,26 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             "location": row.location,
             "content": row.content,
             "sourceHash": row.source_hash,
-            "hasConflict": bool(row.has_conflict),
+            "hasConflict": bool(row.has_conflict) or superseded,
             "conflictNote": row.conflict_note,
+            "superseded": superseded,
             "version": row.version,
             "createdAt": _iso(row.created_at),
         }
 
-    def _serialize_question(q_row, passage_row, audits: list) -> dict:
+    def _serialize_question(q_row, passage_row, audits: list, *, superseded: bool = False) -> dict:
+        effective_conflict = bool(passage_row.has_conflict) or superseded
+        effective_note = (
+            passage_row.conflict_note
+            if passage_row.conflict_note
+            else ("原件已替换，旧版片段不可发布" if superseded else "")
+        )
         check = verify_cloze_evidence(
             passage_row.content,
             q_row.start_offset,
             q_row.end_offset,
-            passage_has_conflict=bool(passage_row.has_conflict),
-            conflict_note=passage_row.conflict_note,
+            passage_has_conflict=effective_conflict,
+            conflict_note=effective_note,
         )
         return {
             "id": q_row.id,
@@ -406,6 +461,11 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 for a in audit_rows:
                     audits_by_q[a.question_id].append(a)
 
+        doc_versions = {d.id: d.version for d in documents}
+        superseded_by_pid = {
+            p.id: (p.document_id is not None and p.version < doc_versions.get(p.document_id, p.version + 1))
+            for p in passages
+        }
         passages_by_id = {p.id: p for p in passages}
         counts = {"draft": 0, "pending_review": 0, "approved": 0, "rejected": 0, "suspended": 0}
         serialized_questions = []
@@ -414,7 +474,11 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 counts[q.status] += 1
             passage_row = passages_by_id.get(q.passage_id)
             if passage_row is not None:
-                serialized_questions.append(_serialize_question(q, passage_row, audits_by_q[q.id]))
+                serialized_questions.append(
+                    _serialize_question(
+                        q, passage_row, audits_by_q[q.id], superseded=superseded_by_pid[passage_row.id]
+                    )
+                )
 
         return {
             "project": {
@@ -428,7 +492,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 "createdAt": _iso(proj.created_at),
             },
             "documents": [_serialize_document(d) for d in documents],
-            "passages": [_serialize_passage(p) for p in passages],
+            "passages": [_serialize_passage(p, superseded=superseded_by_pid[p.id]) for p in passages],
             "questions": serialized_questions,
         }
 
@@ -804,19 +868,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         now = now_utc()
         suspended_count = 0
         with engine.begin() as conn:
-            passage = conn.execute(
-                sa.select(source_passages)
-                .where(
-                    sa.and_(
-                        source_passages.c.id == sid,
-                        source_passages.c.project_id == pid,
-                        source_passages.c.user_id == user["id"],
-                    )
-                )
-                .with_for_update()
-            ).first()
-            if passage is None:
-                raise HTTPException(404, "原文片段不存在")
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, sid)
+            if not body.hasConflict and superseded:
+                raise HTTPException(400, "该原文片段来自已被替换的旧版原件，不可解除隔离")
             conn.execute(
                 sa.update(source_passages)
                 .where(
@@ -903,7 +957,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
     def extract_candidates(pid: str, sid: str, user: dict = Depends(require_user)):
         now = now_utc()
         with engine.begin() as conn:
-            passage = _get_owned_passage(conn, user["id"], pid, sid)
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, sid)
+            if superseded:
+                raise HTTPException(400, "旧版原件片段已隔离，不可继续抽取题目")
             candidates = extract_rule_candidates(
                 passage.content,
                 passage_has_conflict=bool(passage.has_conflict),
@@ -991,7 +1047,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         reason = body.reason.strip()
         now = now_utc()
         with engine.begin() as conn:
-            passage = _get_owned_passage(conn, user["id"], pid, body.passageId)
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, body.passageId)
+            if superseded:
+                raise HTTPException(400, "旧版原件片段已隔离，不可基于旧版创建题目")
             check = verify_cloze_evidence(
                 passage.content,
                 body.startOffset,
@@ -1059,19 +1117,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             )
             if passage_id is None:
                 raise HTTPException(404, "审核题目不存在")
-            passage = conn.execute(
-                sa.select(source_passages)
-                .where(
-                    sa.and_(
-                        source_passages.c.id == passage_id,
-                        source_passages.c.project_id == pid,
-                        source_passages.c.user_id == user["id"],
-                    )
-                )
-                .with_for_update()
-            ).first()
-            if passage is None:
-                raise HTTPException(404, "原文片段不存在")
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, passage_id)
+            if superseded:
+                raise HTTPException(400, "旧版原件片段已隔离，不可修订旧版题目")
             q_row = conn.execute(
                 sa.select(review_questions)
                 .where(
@@ -1159,19 +1207,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             )
             if passage_id is None:
                 raise HTTPException(404, "审核题目不存在")
-            passage = conn.execute(
-                sa.select(source_passages)
-                .where(
-                    sa.and_(
-                        source_passages.c.id == passage_id,
-                        source_passages.c.project_id == pid,
-                        source_passages.c.user_id == user["id"],
-                    )
-                )
-                .with_for_update()
-            ).first()
-            if passage is None:
-                raise HTTPException(404, "原文片段不存在")
+            passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, passage_id)
             q_row = conn.execute(
                 sa.select(review_questions)
                 .where(
@@ -1190,11 +1226,13 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             target_status = ALLOWED_TRANSITIONS.get((q_row.status, action))
             if target_status is None:
                 raise HTTPException(400, f"当前状态（{q_row.status}）不允许执行操作：{action}")
+            if superseded and action in {"approve", "submit", "reopen"}:
+                raise HTTPException(400, "原件已被新版本替换，旧版关联题目已隔离，不可重新开启或发布")
             check = verify_cloze_evidence(
                 passage.content,
                 q_row.start_offset,
                 q_row.end_offset,
-                passage_has_conflict=bool(passage.has_conflict),
+                passage_has_conflict=bool(passage.has_conflict) or superseded,
                 conflict_note=passage.conflict_note,
             )
             if action == "approve" and not check["publishable"]:

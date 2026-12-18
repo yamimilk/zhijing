@@ -769,7 +769,8 @@ onBeforeUnmount(() => {
             <div class="question-row-top">
               <div class="question-tags">
                 <span class="pill pill-muted">{{ p.chapterTitle }}</span>
-                <span v-if="p.hasConflict" class="pill pill-red">存在冲突</span>
+                <span v-if="p.superseded" class="pill pill-red">旧版已隔离</span>
+                <span v-else-if="p.hasConflict" class="pill pill-red">存在冲突</span>
                 <span v-else class="pill pill-green">证据可用</span>
               </div>
               <button
@@ -788,7 +789,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-primary btn-sm"
-                :disabled="busy"
+                :disabled="busy || Boolean(p.superseded)"
                 @click="handleExtract(p)"
               >
                 <Sparkles :size="14" />
@@ -797,11 +798,11 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="btn btn-secondary btn-sm"
-                :disabled="busy"
+                :disabled="busy || Boolean(p.superseded)"
                 @click="handleToggleConflict(p)"
               >
                 <AlertTriangle :size="14" />
-                <span>{{ p.hasConflict ? '解除冲突' : '标记冲突' }}</span>
+                <span>{{ p.superseded ? '已由新版替代' : p.hasConflict ? '解除冲突' : '标记冲突' }}</span>
               </button>
             </div>
           </article>

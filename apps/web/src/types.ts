@@ -115,6 +115,7 @@ export interface SourcePassageItem {
   sourceHash: string
   hasConflict: boolean
   conflictNote: string
+  superseded?: boolean
   version: number
   createdAt: string
 }

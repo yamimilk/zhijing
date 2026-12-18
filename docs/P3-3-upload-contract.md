@@ -13,13 +13,14 @@
 
 单文件上限 `5 MB`（流式读取超限返回 `413`），仅允许 `.txt`、`.md`、`.markdown`、`.docx`、`.pdf`：
 - **TXT**：UTF-8-SIG / UTF-8 / GB18030 解码，按空行分段并记录起止行号（`文件名 · 第 L1–L2 行`）；含 NUL 字节或空文件标记 `failed`。
-- **Markdown**：跟踪 `#` 标题层级作为章节路径（`文件名 · 标题路径 · 第 L1–L2 行`）。
+- **Markdown**：跟踪 `#` 标题层级作为章节路径，超长出处仅截断前置文件名/标题，始终保留末尾行号（`第 L1–L2 行`）。
 - **DOCX**：安全解压 `word/document.xml`（防 Zip Bomb 上限 `10 MB`、拦截 `<!DOCTYPE`/`<!ENTITY` 及加密归档），按标题样式分段并记录段落号；含 `<w:tbl>` 表格时不强行拆解表格，将文档标为 `needs_review` 且生成的片段自动设 `hasConflict = true`（受 P3-2 发布门禁拦截直至人工核查）。
-- **PDF**：校验 `%PDF-` 文件头；检测到 `/Encrypt` 显式标记 `failed`；支持未压缩及 `/FlateDecode`（有界解压）流内文本提取并标注页码；无法提取可靠文本的扫描件/复杂字体 PDF 显式隔离为 `needs_review`。
+- **PDF**：校验 `%PDF-` 文件头；检测到 `/Encrypt` 显式标记 `failed`；严格从 `/Type /Pages -> /Type /Page -> /Contents` 页树解析真实页码（无可靠页树或使用 `/ObjStm` 时隔离为 `needs_review`）；严格校验文本编码（仅接受显式 BOM UTF-16BE 或合法 UTF-8 无控制字符，遇到 CID 码点或不可解码字节直接隔离为 `needs_review` 不入库）。
+- **截断保护**：任意格式超过单次 `500` 段上限时，统一返回 `needs_review` 与明确截断提示，绝不静默伪报 `parsed`。
 
 ## 3. 接口清单（均需登录 Cookie，按 `user_id` 强隔离）
 
 - `POST /api/workspace/projects/{pid}/documents?filename=...`（请求体为文件原始字节）：上传、哈希去重（重复返回 `409`）、私有落盘并解析生成只读原文片段，返回 `201 {"document", "passages"}`。
-- `PUT /api/workspace/projects/{pid}/documents/{doc_id}/replace?filename=...`：按 `source_documents -> source_passages -> review_questions` 锁序升版替换，隔离旧版片段并自动挂起依赖的 `approved`/`pending_review` 题目（写入 `auto_suspend_doc_replace` 审计日志），提交成功后清理旧版磁盘文件。
+- `PUT /api/workspace/projects/{pid}/documents/{doc_id}/replace?filename=...`：按 `source_documents -> source_passages -> review_questions` 锁序升版替换，隔离旧版片段并自动挂起依赖的 `approved`/`pending_review` 题目（写入 `auto_suspend_doc_replace` 审计日志），提交成功后清理旧版磁盘文件。旧版片段（`passage.version < document.version`）受服务端永久冻结：禁止解除冲突、禁止抽题/出题/修订、禁止重新开启或发布。
 - `DELETE /api/workspace/projects/{pid}/documents/{doc_id}`：撤销关联 `user_progress`，级联删除文档/片段/题目/日志，并删除磁盘私有文件。
 - `GET /api/workspace/projects/{pid}` 响应新增 `documents` 数组。
