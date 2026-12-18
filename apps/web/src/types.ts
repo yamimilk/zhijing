@@ -1,5 +1,22 @@
+export interface UserInfo {
+  id: string
+  username: string
+  displayName: string
+}
+
+export interface AuthSessionResponse {
+  user: UserInfo
+  hasLegacyDemo: boolean
+}
+
+export interface ClaimDemoResponse {
+  imported: number
+}
+
 export interface ProjectSummary {
   id: string
+  stableId: string
+  version: number
   title: string
   total: number
   done: number
@@ -9,11 +26,14 @@ export interface ProjectSummary {
 
 export interface ChapterItem {
   id: string
+  stableId: string
   title: string
 }
 
 export interface QuestionItem {
   id: string
+  stableId: string
+  version: number
   chapterId: string
   before: string
   after: string
@@ -24,6 +44,8 @@ export interface QuestionItem {
 
 export interface ProjectDetail {
   id: string
+  stableId: string
+  version: number
   title: string
   chapters: ChapterItem[]
   questions: QuestionItem[]
@@ -34,6 +56,8 @@ export interface AnswerResponse {
   answer: string
   source: string
   location: string
+  questionStableId: string
+  version: number
 }
 
 export interface StarResponse {

@@ -1,5 +1,7 @@
 import type {
   AnswerResponse,
+  AuthSessionResponse,
+  ClaimDemoResponse,
   ProjectDetail,
   ProjectSummary,
   StarResponse,
@@ -15,6 +17,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isUnauthorizedError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401
+}
+
 interface ErrorPayload {
   error?: unknown
 }
@@ -27,7 +33,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     if (init?.body !== undefined && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json')
     }
-    response = await fetch(url, { ...init, headers })
+    response = await fetch(url, { credentials: 'same-origin', ...init, headers })
   } catch {
     throw new ApiError('网络连接失败，请检查服务是否启动后重试')
   }
@@ -65,6 +71,43 @@ export function getErrorMessage(err: unknown, fallback = '加载失败，请重�
     return err.message
   }
   return fallback
+}
+
+export function fetchCurrentUser(): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/me')
+}
+
+export function registerAccount(payload: {
+  username: string
+  password: string
+  displayName?: string
+}): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function loginAccount(payload: {
+  username: string
+  password: string
+}): Promise<AuthSessionResponse> {
+  return requestJson<AuthSessionResponse>('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function logoutAccount(): Promise<{ ok: boolean }> {
+  return requestJson<{ ok: boolean }>('/api/auth/logout', {
+    method: 'POST',
+  })
+}
+
+export function claimLegacyDemo(): Promise<ClaimDemoResponse> {
+  return requestJson<ClaimDemoResponse>('/api/auth/claim-demo', {
+    method: 'POST',
+  })
 }
 
 export function fetchProjects(): Promise<ProjectSummary[]> {
