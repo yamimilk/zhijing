@@ -82,6 +82,7 @@ const pendingStarRetry = ref<{ questionId: string; targetStar: boolean } | null>
 let authSessionSeq = 0
 let projectsRequestSeq = 0
 let detailRequestSeq = 0
+let pendingSilentRefresh = false
 let sessionAbortController: AbortController | null = null
 
 const isMutationPending = computed<boolean>(
@@ -232,6 +233,7 @@ function resetAuthenticatedState(notice: string | null = null): void {
   authSessionSeq += 1
   projectsRequestSeq += 1
   detailRequestSeq += 1
+  pendingSilentRefresh = false
   sessionAbortController?.abort()
   sessionAbortController = null
   checkingAuth.value = false
@@ -364,6 +366,10 @@ async function loadProjectDetail(projectId: string): Promise<void> {
   } finally {
     if (sessionSeq === authSessionSeq && seq === detailRequestSeq) {
       loadingDetail.value = false
+      if (pendingSilentRefresh && !loadingProjects.value) {
+        pendingSilentRefresh = false
+        void refreshProjectsSilently()
+      }
     }
   }
 }
@@ -404,6 +410,10 @@ async function loadInitial(): Promise<void> {
   } finally {
     if (sessionSeq === authSessionSeq && listSeq === projectsRequestSeq) {
       loadingProjects.value = false
+      if (pendingSilentRefresh && !loadingDetail.value) {
+        pendingSilentRefresh = false
+        void refreshProjectsSilently()
+      }
     }
   }
 }
@@ -651,7 +661,11 @@ async function handleOpenPracticeForProject(projectId: string): Promise<void> {
 }
 
 async function refreshProjectsSilently(): Promise<void> {
-  if (!currentUser.value || loadingProjects.value) return
+  if (!currentUser.value) return
+  if (loadingProjects.value || loadingDetail.value) {
+    pendingSilentRefresh = true
+    return
+  }
   const sessionSeq = authSessionSeq
   const listSeq = ++projectsRequestSeq
   const detailSnapshot = detailRequestSeq
@@ -667,7 +681,10 @@ async function refreshProjectsSilently(): Promise<void> {
         : list[0]?.id ?? ''
     selectedProjectId.value = targetId
     if (targetId) {
-      if (detailRequestSeq !== detailSnapshot || loadingDetail.value) return
+      if (detailRequestSeq !== detailSnapshot || loadingDetail.value) {
+        pendingSilentRefresh = true
+        return
+      }
       const detail = await fetchProjectDetail(targetId, signal)
       if (
         sessionSeq !== authSessionSeq ||

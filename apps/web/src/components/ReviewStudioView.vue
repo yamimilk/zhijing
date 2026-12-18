@@ -72,6 +72,7 @@ const noteByQuestion = ref<Record<string, string>>({})
 const expandedAudit = ref<Record<string, boolean>>({})
 
 let loadSeq = 0
+let formOwnerProjectId = ''
 let controller: AbortController | null = null
 
 const STATUS_LABELS: Record<ReviewQuestionStatus, string> = {
@@ -153,9 +154,13 @@ async function loadDetail(pid: string): Promise<void> {
   const seq = ++loadSeq
   controller?.abort()
   controller = new AbortController()
+  if (formOwnerProjectId && formOwnerProjectId !== pid) {
+    resetProjectScopedForms()
+  }
+  formOwnerProjectId = pid
   if (detail.value?.project.id !== pid) {
     detail.value = null
-    resetProjectScopedForms()
+    manualPassageId.value = ''
   }
   loadingDetail.value = true
   studioError.value = null
