@@ -1,6 +1,6 @@
 # 知径 · Zhijing
 
-移动优先的通用资料刷题应用，使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本机或可信内网使用。已实现多账号登录与数据隔离、合成演示题库（apps/api/demo.json）、资料上传解析（TXT / Markdown / DOCX / PDF）、规则考点抽取、原文证据校验与人工审核，审核通过的题目进入练习、错题与收藏。AI 模型生成候选正在 P4 实施。
+移动优先的通用资料刷题应用，使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本机或可信内网使用。已实现多账号登录与数据隔离、合成演示题库（apps/api/demo.json）、资料上传解析（TXT / Markdown / DOCX / PDF）、规则考点抽取、原文证据校验与人工审核，审核通过的题目进入练习题库（答错或主动收藏后再进入错题本与收藏夹）。AI 模型生成候选正在 P4 实施。
 
 ## 首次启动
 
