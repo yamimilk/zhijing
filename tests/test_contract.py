@@ -50,6 +50,9 @@ def test_projects_list_contract(client):
             assert project[key] >= 0
 
     assert {"p0", "p1"} <= {project["id"] for project in projects}
+    by_id = {project["id"]: project for project in projects}
+    assert by_id["p0"]["stableId"] == "prj_084d6408bd7c"
+    assert by_id["p1"]["stableId"] == "prj_91ca73de1dd7"
 
 
 def test_project_detail_contract(client):
