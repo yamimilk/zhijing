@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Layers,
   Library,
   LogOut,
@@ -30,6 +31,7 @@ import {
 } from './api'
 import AuthView from './components/AuthView.vue'
 import PracticeView from './components/PracticeView.vue'
+import ReviewStudioView from './components/ReviewStudioView.vue'
 import type {
   AuthSessionResponse,
   BankStatusFilter,
@@ -638,6 +640,13 @@ function switchTab(tab: NavTab): void {
   activeTab.value = tab
 }
 
+async function handleOpenPracticeForProject(projectId: string): Promise<void> {
+  activeSession.value = null
+  activeTab.value = 'practice'
+  selectedProjectId.value = projectId
+  await loadInitial()
+}
+
 function resetBankFilters(): void {
   bankQuery.value = ''
   bankChapterId.value = 'all'
@@ -729,7 +738,11 @@ onMounted(() => {
       <div class="top-bar-right">
         <span class="demo-badge">
           <span class="demo-dot" />
-          演示资料
+          {{
+            currentUser && projectDetail && projectDetail.isDemo === false
+              ? '个人项目'
+              : '演示资料'
+          }}
         </span>
 
         <div
@@ -1298,7 +1311,16 @@ onMounted(() => {
         </div>
       </template>
 
-      <!-- Tab 4: 统计 -->
+      <!-- Tab 4: 审核工作台 -->
+      <ReviewStudioView
+        v-else-if="activeTab === 'studio'"
+        :key="`studio-${currentUser.id}`"
+        @unauthorized="handleUnauthorized"
+        @projects-changed="void loadInitial()"
+        @open-practice="handleOpenPracticeForProject"
+      />
+
+      <!-- Tab 5: 统计 -->
       <template v-else-if="activeTab === 'stats'">
         <section class="card stats-hero-card" aria-label="掌握统计">
           <div class="chapter-row">
@@ -1447,6 +1469,17 @@ onMounted(() => {
         <span v-if="stats.wrong > 0" class="nav-badge">
           {{ stats.wrong > 99 ? '99+' : stats.wrong }}
         </span>
+      </button>
+
+      <button
+        type="button"
+        class="nav-item"
+        :class="{ active: activeTab === 'studio' }"
+        :aria-current="activeTab === 'studio' ? 'page' : undefined"
+        @click="switchTab('studio')"
+      >
+        <ClipboardCheck :size="20" />
+        <span>审核</span>
       </button>
 
       <button

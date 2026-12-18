@@ -13,6 +13,7 @@ export interface ProjectSummary {
   stableId: string
   version: number
   title: string
+  isDemo?: boolean
   total: number
   done: number
   wrong: number
@@ -42,6 +43,7 @@ export interface ProjectDetail {
   stableId: string
   version: number
   title: string
+  isDemo?: boolean
   chapters: ChapterItem[]
   questions: QuestionItem[]
 }
@@ -59,7 +61,93 @@ export interface StarResponse {
   star: boolean
 }
 
-export type NavTab = 'practice' | 'bank' | 'review' | 'stats'
+export type ReviewQuestionStatus =
+  | 'draft'
+  | 'pending_review'
+  | 'approved'
+  | 'rejected'
+  | 'suspended'
+
+export interface WorkspaceStatusCounts {
+  draft: number
+  pending_review: number
+  approved: number
+  rejected: number
+  suspended: number
+}
+
+export interface WorkspaceProjectSummary {
+  id: string
+  stableId: string
+  title: string
+  description: string
+  version: number
+  passageCount: number
+  counts: WorkspaceStatusCounts
+  createdAt: string
+}
+
+export interface SourcePassageItem {
+  id: string
+  projectId: string
+  chapterTitle: string
+  location: string
+  content: string
+  sourceHash: string
+  hasConflict: boolean
+  conflictNote: string
+  version: number
+  createdAt: string
+}
+
+export interface ReviewAuditLogItem {
+  id: string
+  action: string
+  fromStatus: string
+  toStatus: string
+  note: string
+  createdAt: string
+}
+
+export interface ReviewQuestionItem {
+  id: string
+  stableId: string
+  projectId: string
+  passageId: string
+  chapterTitle: string
+  keypointTitle: string
+  reason: string
+  startOffset: number
+  endOffset: number
+  before: string
+  answer: string
+  after: string
+  source: string
+  location: string
+  status: ReviewQuestionStatus
+  reviewNote: string
+  version: number
+  evidenceOk: boolean
+  publishable: boolean
+  blockReasons: string[]
+  createdAt: string
+  updatedAt: string
+  auditLogs: ReviewAuditLogItem[]
+}
+
+export interface WorkspaceDetail {
+  project: WorkspaceProjectSummary
+  passages: SourcePassageItem[]
+  questions: ReviewQuestionItem[]
+}
+
+export interface ExtractCandidatesResponse {
+  created: ReviewQuestionItem[]
+  skipped: number
+  gapReason: string | null
+}
+
+export type NavTab = 'practice' | 'bank' | 'review' | 'studio' | 'stats'
 
 export type ReviewFilter = 'wrong' | 'star'
 
