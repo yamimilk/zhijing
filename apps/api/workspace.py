@@ -1,0 +1,861 @@
+import sqlalchemy as sa
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
+from sqlalchemy.dialects.postgresql import insert
+
+from .auth import now_utc
+from .database import (
+    review_audit_logs,
+    review_questions,
+    source_passages,
+    user_progress,
+    user_projects,
+)
+from .review import (
+    ALLOWED_TRANSITIONS,
+    chapter_stable_id,
+    content_hash,
+    extract_rule_candidates,
+    new_audit_id,
+    new_passage_id,
+    new_project_id,
+    new_question_id,
+    verify_cloze_evidence,
+)
+
+
+class CreateProjectRequest(BaseModel):
+    title: StrictStr = Field(max_length=120)
+    description: StrictStr = Field(default="", max_length=500)
+
+
+class CreatePassageRequest(BaseModel):
+    chapterTitle: StrictStr = Field(max_length=120)
+    location: StrictStr = Field(default="", max_length=200)
+    content: StrictStr = Field(max_length=20000)
+
+
+class ConflictUpdateRequest(BaseModel):
+    hasConflict: StrictBool
+    conflictNote: StrictStr = Field(default="", max_length=500)
+
+
+class CreateQuestionRequest(BaseModel):
+    passageId: StrictStr = Field(max_length=40)
+    keypointTitle: StrictStr = Field(max_length=120)
+    startOffset: StrictInt
+    endOffset: StrictInt
+    reason: StrictStr = Field(default="", max_length=500)
+    submitForReview: StrictBool = False
+
+
+class ReviseQuestionRequest(BaseModel):
+    keypointTitle: StrictStr | None = Field(default=None, max_length=120)
+    startOffset: StrictInt | None = None
+    endOffset: StrictInt | None = None
+    reason: StrictStr | None = Field(default=None, max_length=500)
+    note: StrictStr = Field(default="", max_length=500)
+
+
+class TransitionRequest(BaseModel):
+    action: StrictStr = Field(max_length=32)
+    note: StrictStr = Field(default="", max_length=500)
+    expectedVersion: StrictInt | None = None
+
+
+def _non_empty(value: str, label: str, max_len: int) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise HTTPException(400, f"{label}不能为空")
+    if len(cleaned) > max_len:
+        raise HTTPException(400, f"{label}不能超过 {max_len} 字")
+    return cleaned
+
+
+def _iso(dt) -> str:
+    return dt.isoformat() if dt is not None else ""
+
+
+def load_user_practice_projects(engine, user_id: str) -> dict:
+    """Load current user's personal projects with ONLY approved questions for practice endpoints."""
+    with engine.connect() as conn:
+        proj_rows = conn.execute(
+            sa.select(user_projects)
+            .where(user_projects.c.user_id == user_id)
+            .order_by(user_projects.c.created_at.asc(), user_projects.c.id.asc())
+        ).fetchall()
+        if not proj_rows:
+            return {}
+        proj_ids = [r.id for r in proj_rows]
+        q_rows = conn.execute(
+            sa.select(
+                review_questions,
+                source_passages.c.content.label("passage_content"),
+                source_passages.c.location.label("passage_location"),
+                source_passages.c.has_conflict.label("passage_conflict"),
+            )
+            .select_from(
+                review_questions.join(
+                    source_passages, review_questions.c.passage_id == source_passages.c.id
+                )
+            )
+            .where(
+                sa.and_(
+                    review_questions.c.user_id == user_id,
+                    review_questions.c.project_id.in_(proj_ids),
+                    review_questions.c.status == "approved",
+                    source_passages.c.has_conflict.is_(False),
+                )
+            )
+            .order_by(review_questions.c.created_at.asc(), review_questions.c.id.asc())
+        ).fetchall()
+
+    grouped_q: dict[str, list] = {pid: [] for pid in proj_ids}
+    for row in q_rows:
+        grouped_q[row.project_id].append(row)
+
+    result = {}
+    for p in proj_rows:
+        chapters_map: dict[str, dict] = {}
+        questions_map: dict[str, dict] = {}
+        for q in grouped_q[p.id]:
+            cid = chapter_stable_id(p.id, q.chapter_title)
+            if cid not in chapters_map:
+                chapters_map[cid] = dict(id=cid, stableId=cid, title=q.chapter_title)
+            questions_map[q.id] = dict(
+                id=q.id,
+                stableId=q.id,
+                version=q.version,
+                chapterId=cid,
+                before=q.before_text,
+                after=q.after_text,
+                answer=q.answer_text,
+                source=q.passage_content,
+                location=q.passage_location or f"{q.chapter_title}",
+            )
+        result[p.id] = dict(
+            id=p.id,
+            stableId=p.id,
+            version=p.version,
+            title=p.title,
+            isDemo=False,
+            chapters=list(chapters_map.values()),
+            questions=questions_map,
+        )
+    return result
+
+
+def build_workspace_router(engine, require_user) -> APIRouter:
+    router = APIRouter(prefix="/api/workspace", tags=["workspace"])
+
+    def _get_owned_project(conn, user_id: str, pid: str):
+        row = conn.execute(
+            sa.select(user_projects).where(
+                sa.and_(user_projects.c.id == pid, user_projects.c.user_id == user_id)
+            )
+        ).first()
+        if row is None:
+            raise HTTPException(404, "个人项目不存在")
+        return row
+
+    def _get_owned_passage(conn, user_id: str, pid: str, sid: str):
+        row = conn.execute(
+            sa.select(source_passages).where(
+                sa.and_(
+                    source_passages.c.id == sid,
+                    source_passages.c.project_id == pid,
+                    source_passages.c.user_id == user_id,
+                )
+            )
+        ).first()
+        if row is None:
+            raise HTTPException(404, "原文片段不存在")
+        return row
+
+    def _serialize_passage(row) -> dict:
+        return {
+            "id": row.id,
+            "projectId": row.project_id,
+            "chapterTitle": row.chapter_title,
+            "location": row.location,
+            "content": row.content,
+            "sourceHash": row.source_hash,
+            "hasConflict": bool(row.has_conflict),
+            "conflictNote": row.conflict_note,
+            "version": row.version,
+            "createdAt": _iso(row.created_at),
+        }
+
+    def _serialize_question(q_row, passage_row, audits: list) -> dict:
+        check = verify_cloze_evidence(
+            passage_row.content,
+            q_row.start_offset,
+            q_row.end_offset,
+            passage_has_conflict=bool(passage_row.has_conflict),
+            conflict_note=passage_row.conflict_note,
+        )
+        return {
+            "id": q_row.id,
+            "stableId": q_row.id,
+            "projectId": q_row.project_id,
+            "passageId": q_row.passage_id,
+            "chapterTitle": q_row.chapter_title,
+            "keypointTitle": q_row.keypoint_title,
+            "reason": q_row.reason,
+            "startOffset": q_row.start_offset,
+            "endOffset": q_row.end_offset,
+            "before": q_row.before_text,
+            "answer": q_row.answer_text,
+            "after": q_row.after_text,
+            "source": passage_row.content,
+            "location": passage_row.location,
+            "status": q_row.status,
+            "reviewNote": q_row.review_note,
+            "version": q_row.version,
+            "evidenceOk": check["evidenceOk"],
+            "publishable": check["publishable"],
+            "blockReasons": check["blockReasons"],
+            "createdAt": _iso(q_row.created_at),
+            "updatedAt": _iso(q_row.updated_at),
+            "auditLogs": [
+                {
+                    "id": a.id,
+                    "action": a.action,
+                    "fromStatus": a.from_status,
+                    "toStatus": a.to_status,
+                    "note": a.note,
+                    "createdAt": _iso(a.created_at),
+                }
+                for a in audits
+            ],
+        }
+
+    @router.post("/projects", status_code=201)
+    def create_project(body: CreateProjectRequest, user: dict = Depends(require_user)):
+        title = _non_empty(body.title, "项目名称", 120)
+        description = body.description.strip()
+        pid = new_project_id()
+        now = now_utc()
+        with engine.begin() as conn:
+            conn.execute(
+                insert(user_projects).values(
+                    id=pid,
+                    user_id=user["id"],
+                    title=title,
+                    description=description,
+                    version=1,
+                    created_at=now,
+                )
+            )
+        return {
+            "id": pid,
+            "stableId": pid,
+            "title": title,
+            "description": description,
+            "version": 1,
+            "passageCount": 0,
+            "counts": {"draft": 0, "pending_review": 0, "approved": 0, "rejected": 0, "suspended": 0},
+            "createdAt": _iso(now),
+        }
+
+    @router.get("/projects")
+    def list_projects(user: dict = Depends(require_user)):
+        with engine.connect() as conn:
+            proj_rows = conn.execute(
+                sa.select(user_projects)
+                .where(user_projects.c.user_id == user["id"])
+                .order_by(user_projects.c.created_at.desc(), user_projects.c.id.asc())
+            ).fetchall()
+            if not proj_rows:
+                return []
+            pids = [r.id for r in proj_rows]
+            p_counts = dict(
+                conn.execute(
+                    sa.select(source_passages.c.project_id, sa.func.count())
+                    .where(
+                        sa.and_(
+                            source_passages.c.user_id == user["id"],
+                            source_passages.c.project_id.in_(pids),
+                        )
+                    )
+                    .group_by(source_passages.c.project_id)
+                ).fetchall()
+            )
+            q_rows = conn.execute(
+                sa.select(review_questions.c.project_id, review_questions.c.status, sa.func.count())
+                .where(
+                    sa.and_(
+                        review_questions.c.user_id == user["id"],
+                        review_questions.c.project_id.in_(pids),
+                    )
+                )
+                .group_by(review_questions.c.project_id, review_questions.c.status)
+            ).fetchall()
+
+        status_map = {
+            pid: {"draft": 0, "pending_review": 0, "approved": 0, "rejected": 0, "suspended": 0}
+            for pid in pids
+        }
+        for pid, st, cnt in q_rows:
+            if st in status_map[pid]:
+                status_map[pid][st] = int(cnt)
+
+        return [
+            {
+                "id": r.id,
+                "stableId": r.id,
+                "title": r.title,
+                "description": r.description,
+                "version": r.version,
+                "passageCount": int(p_counts.get(r.id, 0)),
+                "counts": status_map[r.id],
+                "createdAt": _iso(r.created_at),
+            }
+            for r in proj_rows
+        ]
+
+    @router.get("/projects/{pid}")
+    def get_project_workspace(pid: str, user: dict = Depends(require_user)):
+        with engine.connect() as conn:
+            proj = _get_owned_project(conn, user["id"], pid)
+            passages = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.user_id == user["id"],
+                        source_passages.c.project_id == pid,
+                    )
+                )
+                .order_by(source_passages.c.created_at.desc(), source_passages.c.id.asc())
+            ).fetchall()
+            questions = conn.execute(
+                sa.select(review_questions)
+                .where(
+                    sa.and_(
+                        review_questions.c.user_id == user["id"],
+                        review_questions.c.project_id == pid,
+                    )
+                )
+                .order_by(review_questions.c.created_at.desc(), review_questions.c.id.asc())
+            ).fetchall()
+            qids = [q.id for q in questions]
+            audits_by_q: dict[str, list] = {qid: [] for qid in qids}
+            if qids:
+                audit_rows = conn.execute(
+                    sa.select(review_audit_logs)
+                    .where(review_audit_logs.c.question_id.in_(qids))
+                    .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
+                ).fetchall()
+                for a in audit_rows:
+                    audits_by_q[a.question_id].append(a)
+
+        passages_by_id = {p.id: p for p in passages}
+        counts = {"draft": 0, "pending_review": 0, "approved": 0, "rejected": 0, "suspended": 0}
+        serialized_questions = []
+        for q in questions:
+            if q.status in counts:
+                counts[q.status] += 1
+            passage_row = passages_by_id.get(q.passage_id)
+            if passage_row is not None:
+                serialized_questions.append(_serialize_question(q, passage_row, audits_by_q[q.id]))
+
+        return {
+            "project": {
+                "id": proj.id,
+                "stableId": proj.id,
+                "title": proj.title,
+                "description": proj.description,
+                "version": proj.version,
+                "passageCount": len(passages),
+                "counts": counts,
+                "createdAt": _iso(proj.created_at),
+            },
+            "passages": [_serialize_passage(p) for p in passages],
+            "questions": serialized_questions,
+        }
+
+    @router.delete("/projects/{pid}")
+    def delete_project(pid: str, user: dict = Depends(require_user)):
+        with engine.begin() as conn:
+            _get_owned_project(conn, user["id"], pid)
+            conn.execute(
+                sa.delete(user_progress).where(
+                    sa.and_(
+                        user_progress.c.user_id == user["id"],
+                        user_progress.c.project_stable_id == pid,
+                    )
+                )
+            )
+            conn.execute(
+                sa.delete(user_projects).where(
+                    sa.and_(user_projects.c.id == pid, user_projects.c.user_id == user["id"])
+                )
+            )
+        return {"ok": True}
+
+    @router.post("/projects/{pid}/passages", status_code=201)
+    def create_passage(pid: str, body: CreatePassageRequest, user: dict = Depends(require_user)):
+        chapter_title = _non_empty(body.chapterTitle, "章节名称", 120)
+        content = _non_empty(body.content, "原文内容", 20000)
+        location = body.location.strip() or f"{chapter_title} · 原文片段"
+        sid = new_passage_id()
+        now = now_utc()
+        with engine.begin() as conn:
+            _get_owned_project(conn, user["id"], pid)
+            conn.execute(
+                insert(source_passages).values(
+                    id=sid,
+                    user_id=user["id"],
+                    project_id=pid,
+                    chapter_title=chapter_title,
+                    location=location,
+                    content=content,
+                    source_hash=content_hash(content),
+                    has_conflict=False,
+                    conflict_note="",
+                    version=1,
+                    created_at=now,
+                )
+            )
+            row = _get_owned_passage(conn, user["id"], pid, sid)
+        return _serialize_passage(row)
+
+    @router.put("/projects/{pid}/passages/{sid}/conflict")
+    def set_passage_conflict(
+        pid: str, sid: str, body: ConflictUpdateRequest, user: dict = Depends(require_user)
+    ):
+        note = body.conflictNote.strip()
+        now = now_utc()
+        suspended_count = 0
+        with engine.begin() as conn:
+            passage = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == sid,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if passage is None:
+                raise HTTPException(404, "原文片段不存在")
+            conn.execute(
+                sa.update(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == sid,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .values(has_conflict=body.hasConflict, conflict_note=note if body.hasConflict else "")
+            )
+            if body.hasConflict:
+                affected = conn.execute(
+                    sa.select(review_questions)
+                    .where(
+                        sa.and_(
+                            review_questions.c.passage_id == sid,
+                            review_questions.c.user_id == user["id"],
+                            review_questions.c.status.in_(["approved", "pending_review"]),
+                        )
+                    )
+                    .with_for_update()
+                ).fetchall()
+                suspend_note = note or "关联原文标记为存在冲突，已自动挂起"
+                for q in affected:
+                    conn.execute(
+                        sa.update(review_questions)
+                        .where(review_questions.c.id == q.id)
+                        .values(status="suspended", review_note=suspend_note, updated_at=now)
+                    )
+                    conn.execute(
+                        insert(review_audit_logs).values(
+                            id=new_audit_id(),
+                            question_id=q.id,
+                            user_id=user["id"],
+                            action="auto_suspend_conflict",
+                            from_status=q.status,
+                            to_status="suspended",
+                            note=suspend_note,
+                            created_at=now,
+                        )
+                    )
+                    suspended_count += 1
+            row = _get_owned_passage(conn, user["id"], pid, sid)
+        return {"passage": _serialize_passage(row), "suspendedCount": suspended_count}
+
+    @router.delete("/projects/{pid}/passages/{sid}")
+    def delete_passage(pid: str, sid: str, user: dict = Depends(require_user)):
+        with engine.begin() as conn:
+            _get_owned_passage(conn, user["id"], pid, sid)
+            dependent_ids = [
+                r[0]
+                for r in conn.execute(
+                    sa.select(review_questions.c.id).where(
+                        sa.and_(
+                            review_questions.c.passage_id == sid,
+                            review_questions.c.user_id == user["id"],
+                        )
+                    )
+                ).fetchall()
+            ]
+            if dependent_ids:
+                conn.execute(
+                    sa.delete(user_progress).where(
+                        sa.and_(
+                            user_progress.c.user_id == user["id"],
+                            user_progress.c.project_stable_id == pid,
+                            user_progress.c.question_stable_id.in_(dependent_ids),
+                        )
+                    )
+                )
+            conn.execute(
+                sa.delete(source_passages).where(
+                    sa.and_(
+                        source_passages.c.id == sid,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+            )
+        return {"ok": True, "removedQuestions": len(dependent_ids)}
+
+    @router.post("/projects/{pid}/passages/{sid}/extract")
+    def extract_candidates(pid: str, sid: str, user: dict = Depends(require_user)):
+        now = now_utc()
+        with engine.begin() as conn:
+            passage = _get_owned_passage(conn, user["id"], pid, sid)
+            candidates = extract_rule_candidates(
+                passage.content,
+                passage_has_conflict=bool(passage.has_conflict),
+                conflict_note=passage.conflict_note,
+            )
+            if not candidates:
+                return {
+                    "created": [],
+                    "skipped": 0,
+                    "gapReason": "原文中未检测到可唯一回读的考点证据，已停止出题",
+                }
+            existing_spans = {
+                (r.start_offset, r.end_offset)
+                for r in conn.execute(
+                    sa.select(review_questions.c.start_offset, review_questions.c.end_offset).where(
+                        sa.and_(
+                            review_questions.c.passage_id == sid,
+                            review_questions.c.user_id == user["id"],
+                            review_questions.c.status != "rejected",
+                        )
+                    )
+                ).fetchall()
+            }
+            created_items = []
+            skipped = 0
+            for cand in candidates:
+                span = (cand["startOffset"], cand["endOffset"])
+                if span in existing_spans:
+                    skipped += 1
+                    continue
+                existing_spans.add(span)
+                qid = new_question_id()
+                initial_status = "suspended" if passage.has_conflict else "pending_review"
+                note = (
+                    "关联原文存在未决冲突，候选已隔离挂起"
+                    if passage.has_conflict
+                    else "规则抽取候选并已通过原文回读检查"
+                )
+                conn.execute(
+                    insert(review_questions).values(
+                        id=qid,
+                        user_id=user["id"],
+                        project_id=pid,
+                        passage_id=sid,
+                        chapter_title=passage.chapter_title,
+                        keypoint_title=cand["keypointTitle"],
+                        reason=cand["reason"],
+                        start_offset=cand["startOffset"],
+                        end_offset=cand["endOffset"],
+                        before_text=cand["before"],
+                        answer_text=cand["answer"],
+                        after_text=cand["after"],
+                        status=initial_status,
+                        review_note=note if passage.has_conflict else "",
+                        version=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                audit_id = new_audit_id()
+                conn.execute(
+                    insert(review_audit_logs).values(
+                        id=audit_id,
+                        question_id=qid,
+                        user_id=user["id"],
+                        action="extract_rule",
+                        from_status="none",
+                        to_status=initial_status,
+                        note=note,
+                        created_at=now,
+                    )
+                )
+                q_row = conn.execute(
+                    sa.select(review_questions).where(review_questions.c.id == qid)
+                ).first()
+                audits = conn.execute(
+                    sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
+                ).fetchall()
+                created_items.append(_serialize_question(q_row, passage, audits))
+        return {"created": created_items, "skipped": skipped, "gapReason": None}
+
+    @router.post("/projects/{pid}/questions", status_code=201)
+    def create_question(pid: str, body: CreateQuestionRequest, user: dict = Depends(require_user)):
+        keypoint_title = _non_empty(body.keypointTitle, "考点名称", 120)
+        reason = body.reason.strip()
+        now = now_utc()
+        with engine.begin() as conn:
+            passage = _get_owned_passage(conn, user["id"], pid, body.passageId)
+            check = verify_cloze_evidence(
+                passage.content,
+                body.startOffset,
+                body.endOffset,
+                passage_has_conflict=bool(passage.has_conflict),
+                conflict_note=passage.conflict_note,
+            )
+            if not check["evidenceOk"]:
+                raise HTTPException(400, "原文证据校验未通过：" + "；".join(check["blockReasons"]))
+            initial_status = "pending_review" if body.submitForReview else "draft"
+            qid = new_question_id()
+            conn.execute(
+                insert(review_questions).values(
+                    id=qid,
+                    user_id=user["id"],
+                    project_id=pid,
+                    passage_id=passage.id,
+                    chapter_title=passage.chapter_title,
+                    keypoint_title=keypoint_title,
+                    reason=reason,
+                    start_offset=body.startOffset,
+                    end_offset=body.endOffset,
+                    before_text=check["before"],
+                    answer_text=check["answer"],
+                    after_text=check["after"],
+                    status=initial_status,
+                    review_note="",
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            conn.execute(
+                insert(review_audit_logs).values(
+                    id=new_audit_id(),
+                    question_id=qid,
+                    user_id=user["id"],
+                    action="create",
+                    from_status="none",
+                    to_status=initial_status,
+                    note="手工圈选原文创建挖空题",
+                    created_at=now,
+                )
+            )
+            q_row = conn.execute(sa.select(review_questions).where(review_questions.c.id == qid)).first()
+            audits = conn.execute(
+                sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
+            ).fetchall()
+        return _serialize_question(q_row, passage, audits)
+
+    @router.patch("/projects/{pid}/questions/{qid}")
+    def revise_question(
+        pid: str, qid: str, body: ReviseQuestionRequest, user: dict = Depends(require_user)
+    ):
+        now = now_utc()
+        with engine.begin() as conn:
+            passage_id = conn.scalar(
+                sa.select(review_questions.c.passage_id).where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.project_id == pid,
+                        review_questions.c.user_id == user["id"],
+                    )
+                )
+            )
+            if passage_id is None:
+                raise HTTPException(404, "审核题目不存在")
+            passage = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == passage_id,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if passage is None:
+                raise HTTPException(404, "原文片段不存在")
+            q_row = conn.execute(
+                sa.select(review_questions)
+                .where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.project_id == pid,
+                        review_questions.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if q_row is None:
+                raise HTTPException(404, "审核题目不存在")
+            next_start = q_row.start_offset if body.startOffset is None else body.startOffset
+            next_end = q_row.end_offset if body.endOffset is None else body.endOffset
+            next_title = (
+                q_row.keypoint_title
+                if body.keypointTitle is None
+                else _non_empty(body.keypointTitle, "考点名称", 120)
+            )
+            next_reason = q_row.reason if body.reason is None else body.reason.strip()
+            check = verify_cloze_evidence(
+                passage.content,
+                next_start,
+                next_end,
+                passage_has_conflict=bool(passage.has_conflict),
+                conflict_note=passage.conflict_note,
+            )
+            if not check["evidenceOk"]:
+                raise HTTPException(400, "修订后原文证据校验未通过：" + "；".join(check["blockReasons"]))
+            next_version = q_row.version + 1
+            conn.execute(
+                sa.update(review_questions)
+                .where(review_questions.c.id == qid)
+                .values(
+                    keypoint_title=next_title,
+                    reason=next_reason,
+                    start_offset=next_start,
+                    end_offset=next_end,
+                    before_text=check["before"],
+                    answer_text=check["answer"],
+                    after_text=check["after"],
+                    status="pending_review",
+                    review_note=body.note.strip(),
+                    version=next_version,
+                    updated_at=now,
+                )
+            )
+            conn.execute(
+                insert(review_audit_logs).values(
+                    id=new_audit_id(),
+                    question_id=qid,
+                    user_id=user["id"],
+                    action="revise",
+                    from_status=q_row.status,
+                    to_status="pending_review",
+                    note=body.note.strip() or f"修订为 v{next_version}，重新进入待审核",
+                    created_at=now,
+                )
+            )
+            updated = conn.execute(sa.select(review_questions).where(review_questions.c.id == qid)).first()
+            audits = conn.execute(
+                sa.select(review_audit_logs)
+                .where(review_audit_logs.c.question_id == qid)
+                .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
+            ).fetchall()
+        return _serialize_question(updated, passage, audits)
+
+    @router.post("/projects/{pid}/questions/{qid}/transition")
+    def transition_question(
+        pid: str, qid: str, body: TransitionRequest, user: dict = Depends(require_user)
+    ):
+        action = body.action.strip().lower()
+        note = body.note.strip()
+        now = now_utc()
+        with engine.begin() as conn:
+            passage_id = conn.scalar(
+                sa.select(review_questions.c.passage_id).where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.project_id == pid,
+                        review_questions.c.user_id == user["id"],
+                    )
+                )
+            )
+            if passage_id is None:
+                raise HTTPException(404, "审核题目不存在")
+            passage = conn.execute(
+                sa.select(source_passages)
+                .where(
+                    sa.and_(
+                        source_passages.c.id == passage_id,
+                        source_passages.c.project_id == pid,
+                        source_passages.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if passage is None:
+                raise HTTPException(404, "原文片段不存在")
+            q_row = conn.execute(
+                sa.select(review_questions)
+                .where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.project_id == pid,
+                        review_questions.c.user_id == user["id"],
+                    )
+                )
+                .with_for_update()
+            ).first()
+            if q_row is None:
+                raise HTTPException(404, "审核题目不存在")
+            if body.expectedVersion is not None and q_row.version != body.expectedVersion:
+                raise HTTPException(409, "题目版本已变更，请刷新后复核")
+            target_status = ALLOWED_TRANSITIONS.get((q_row.status, action))
+            if target_status is None:
+                raise HTTPException(400, f"当前状态（{q_row.status}）不允许执行操作：{action}")
+            check = verify_cloze_evidence(
+                passage.content,
+                q_row.start_offset,
+                q_row.end_offset,
+                passage_has_conflict=bool(passage.has_conflict),
+                conflict_note=passage.conflict_note,
+            )
+            if action == "approve" and not check["publishable"]:
+                raise HTTPException(400, "发布校验未通过：" + "；".join(check["blockReasons"]))
+            if action in {"submit", "reopen"} and not check["evidenceOk"]:
+                raise HTTPException(400, "原文证据校验未通过：" + "；".join(check["blockReasons"]))
+            res = conn.execute(
+                sa.update(review_questions)
+                .where(
+                    sa.and_(
+                        review_questions.c.id == qid,
+                        review_questions.c.version == q_row.version,
+                        review_questions.c.status == q_row.status,
+                    )
+                )
+                .values(status=target_status, review_note=note, updated_at=now)
+            )
+            if res.rowcount != 1:
+                raise HTTPException(409, "题目状态已被其他请求更新，请刷新后重试")
+            conn.execute(
+                insert(review_audit_logs).values(
+                    id=new_audit_id(),
+                    question_id=qid,
+                    user_id=user["id"],
+                    action=action,
+                    from_status=q_row.status,
+                    to_status=target_status,
+                    note=note,
+                    created_at=now,
+                )
+            )
+            updated = conn.execute(sa.select(review_questions).where(review_questions.c.id == qid)).first()
+            audits = conn.execute(
+                sa.select(review_audit_logs)
+                .where(review_audit_logs.c.question_id == qid)
+                .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
+            ).fetchall()
+        return _serialize_question(updated, passage, audits)
+
+    return router

@@ -1,9 +1,14 @@
 import type {
   AnswerResponse,
   AuthSessionResponse,
+  ExtractCandidatesResponse,
   ProjectDetail,
   ProjectSummary,
+  ReviewQuestionItem,
+  SourcePassageItem,
   StarResponse,
+  WorkspaceDetail,
+  WorkspaceProjectSummary,
 } from './types'
 
 export class ApiError extends Error {
@@ -148,6 +153,117 @@ export function updateQuestionStar(
     {
       method: 'PUT',
       body: JSON.stringify({ star }),
+    },
+  )
+}
+
+export function fetchWorkspaceProjects(
+  signal?: AbortSignal,
+): Promise<WorkspaceProjectSummary[]> {
+  return requestJson<WorkspaceProjectSummary[]>('/api/workspace/projects', { signal })
+}
+
+export function createWorkspaceProject(payload: {
+  title: string
+  description?: string
+}): Promise<WorkspaceProjectSummary> {
+  return requestJson<WorkspaceProjectSummary>('/api/workspace/projects', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function fetchWorkspaceDetail(
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<WorkspaceDetail> {
+  return requestJson<WorkspaceDetail>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}`,
+    { signal },
+  )
+}
+
+export function createSourcePassage(
+  projectId: string,
+  payload: { chapterTitle: string; location?: string; content: string },
+): Promise<SourcePassageItem> {
+  return requestJson<SourcePassageItem>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/passages`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function updatePassageConflict(
+  projectId: string,
+  passageId: string,
+  payload: { hasConflict: boolean; conflictNote?: string },
+): Promise<{ passage: SourcePassageItem; suspendedCount: number }> {
+  return requestJson<{ passage: SourcePassageItem; suspendedCount: number }>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/passages/${encodeURIComponent(passageId)}/conflict`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function deleteSourcePassage(
+  projectId: string,
+  passageId: string,
+): Promise<{ ok: boolean; removedQuestions: number }> {
+  return requestJson<{ ok: boolean; removedQuestions: number }>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/passages/${encodeURIComponent(passageId)}`,
+    {
+      method: 'DELETE',
+    },
+  )
+}
+
+export function extractPassageCandidates(
+  projectId: string,
+  passageId: string,
+): Promise<ExtractCandidatesResponse> {
+  return requestJson<ExtractCandidatesResponse>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/passages/${encodeURIComponent(passageId)}/extract`,
+    {
+      method: 'POST',
+    },
+  )
+}
+
+export function createReviewQuestion(
+  projectId: string,
+  payload: {
+    passageId: string
+    keypointTitle: string
+    startOffset: number
+    endOffset: number
+    reason?: string
+    submitForReview?: boolean
+  },
+): Promise<ReviewQuestionItem> {
+  return requestJson<ReviewQuestionItem>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/questions`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function transitionReviewQuestion(
+  projectId: string,
+  questionId: string,
+  payload: { action: string; note?: string; expectedVersion?: number },
+): Promise<ReviewQuestionItem> {
+  return requestJson<ReviewQuestionItem>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/transition`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
     },
   )
 }

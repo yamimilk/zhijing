@@ -1,0 +1,823 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  FilePlus2,
+  FolderPlus,
+  History,
+  PauseCircle,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from '@lucide/vue'
+import {
+  createReviewQuestion,
+  createSourcePassage,
+  createWorkspaceProject,
+  deleteSourcePassage,
+  extractPassageCandidates,
+  fetchWorkspaceDetail,
+  fetchWorkspaceProjects,
+  getErrorMessage,
+  isAbortError,
+  isUnauthorizedError,
+  transitionReviewQuestion,
+  updatePassageConflict,
+} from '../api'
+import type {
+  ReviewQuestionItem,
+  ReviewQuestionStatus,
+  SourcePassageItem,
+  WorkspaceDetail,
+  WorkspaceProjectSummary,
+} from '../types'
+
+const emit = defineEmits<{
+  (e: 'unauthorized', message: string): void
+  (e: 'projects-changed', preferredProjectId?: string): void
+  (e: 'open-practice', projectId: string): void
+}>()
+
+const workspaceProjects = ref<WorkspaceProjectSummary[]>([])
+const selectedProjectId = ref<string>('')
+const detail = ref<WorkspaceDetail | null>(null)
+const loadingList = ref<boolean>(true)
+const loadingDetail = ref<boolean>(false)
+const busy = ref<boolean>(false)
+const studioError = ref<string | null>(null)
+const studioNotice = ref<string | null>(null)
+
+// Create project form
+const newProjectTitle = ref<string>('')
+const newProjectDesc = ref<string>('')
+
+// Create passage form
+const chapterTitle = ref<string>('')
+const passageLocation = ref<string>('')
+const passageContent = ref<string>('')
+
+// Manual cloze form
+const manualPassageId = ref<string>('')
+const manualKeypoint = ref<string>('')
+const manualAnswerText = ref<string>('')
+const manualReason = ref<string>('')
+
+// Review filter & per-question notes / audit expansion
+const statusFilter = ref<'all' | ReviewQuestionStatus>('all')
+const noteByQuestion = ref<Record<string, string>>({})
+const expandedAudit = ref<Record<string, boolean>>({})
+
+let loadSeq = 0
+let formOwnerProjectId = ''
+let controller: AbortController | null = null
+
+const STATUS_LABELS: Record<ReviewQuestionStatus, string> = {
+  draft: '草稿',
+  pending_review: '待审核',
+  approved: '已发布',
+  rejected: '已驳回',
+  suspended: '已挂起',
+}
+
+const filteredQuestions = computed<ReviewQuestionItem[]>(() => {
+  const list = detail.value?.questions ?? []
+  if (statusFilter.value === 'all') return list
+  return list.filter((item) => item.status === statusFilter.value)
+})
+
+const selectedManualPassage = computed<SourcePassageItem | undefined>(() =>
+  (detail.value?.passages ?? []).find((p) => p.id === manualPassageId.value),
+)
+
+const manualMatchInfo = computed(() => {
+  const passage = selectedManualPassage.value
+  const answer = manualAnswerText.value
+  if (!passage || !answer) {
+    return { valid: false, message: '', startOffset: -1, endOffset: -1 }
+  }
+  const first = passage.content.indexOf(answer)
+  if (first < 0) {
+    return {
+      valid: false,
+      message: '答案片段未在选定原文中逐字出现，无法出题',
+      startOffset: -1,
+      endOffset: -1,
+    }
+  }
+  const second = passage.content.indexOf(answer, first + 1)
+  if (second >= 0) {
+    return {
+      valid: false,
+      message: '该片段在原文中出现多次，请补全更精确的答案区间',
+      startOffset: -1,
+      endOffset: -1,
+    }
+  }
+  const startCodePoint = Array.from(passage.content.slice(0, first)).length
+  const answerCodePoints = Array.from(answer).length
+  const endCodePoint = startCodePoint + answerCodePoints
+  return {
+    valid: true,
+    message: `已唯一回读原文区间 [${startCodePoint}, ${endCodePoint})`,
+    startOffset: startCodePoint,
+    endOffset: endCodePoint,
+  }
+})
+
+function handleError(err: unknown, fallback: string): void {
+  if (isAbortError(err)) return
+  if (isUnauthorizedError(err)) {
+    emit('unauthorized', getErrorMessage(err, '登录状态已失效，请重新登录'))
+    return
+  }
+  studioError.value = getErrorMessage(err, fallback)
+}
+
+function resetProjectScopedForms(): void {
+  chapterTitle.value = ''
+  passageLocation.value = ''
+  passageContent.value = ''
+  manualPassageId.value = ''
+  manualKeypoint.value = ''
+  manualAnswerText.value = ''
+  manualReason.value = ''
+  statusFilter.value = 'all'
+  noteByQuestion.value = {}
+  expandedAudit.value = {}
+}
+
+async function loadDetail(pid: string): Promise<void> {
+  const seq = ++loadSeq
+  controller?.abort()
+  controller = new AbortController()
+  const switchedProject = Boolean(formOwnerProjectId && formOwnerProjectId !== pid)
+  if (switchedProject) {
+    resetProjectScopedForms()
+  }
+  formOwnerProjectId = pid
+  if (detail.value?.project.id !== pid) {
+    detail.value = null
+  }
+  loadingDetail.value = true
+  studioError.value = null
+  try {
+    const res = await fetchWorkspaceDetail(pid, controller.signal)
+    if (seq !== loadSeq) return
+    detail.value = res
+    const hasManualDraft = Boolean(
+      manualKeypoint.value.trim() || manualAnswerText.value || manualReason.value.trim(),
+    )
+    if (res.passages.length === 0) {
+      manualPassageId.value = ''
+    } else if (manualPassageId.value) {
+      if (!res.passages.some((p) => p.id === manualPassageId.value)) {
+        manualPassageId.value = hasManualDraft ? '' : (res.passages[0]?.id ?? '')
+      }
+    } else if (!hasManualDraft) {
+      manualPassageId.value = res.passages[0]?.id ?? ''
+    }
+  } catch (err: unknown) {
+    if (seq !== loadSeq) return
+    detail.value = null
+    handleError(err, '审核工作台数据加载失败')
+  } finally {
+    if (seq === loadSeq) {
+      loadingDetail.value = false
+    }
+  }
+}
+
+async function loadProjects(preferredId?: string): Promise<void> {
+  loadingList.value = true
+  studioError.value = null
+  try {
+    const list = await fetchWorkspaceProjects()
+    workspaceProjects.value = list
+    const target =
+      (preferredId && list.some((p) => p.id === preferredId) && preferredId) ||
+      (selectedProjectId.value &&
+        list.some((p) => p.id === selectedProjectId.value) &&
+        selectedProjectId.value) ||
+      list[0]?.id ||
+      ''
+    selectedProjectId.value = target
+    if (target) {
+      await loadDetail(target)
+    } else {
+      detail.value = null
+    }
+  } catch (err: unknown) {
+    handleError(err, '个人项目列表加载失败')
+  } finally {
+    loadingList.value = false
+  }
+}
+
+async function handleCreateProject(): Promise<void> {
+  if (busy.value) return
+  const title = newProjectTitle.value.trim()
+  if (!title) {
+    studioError.value = '请输入个人项目名称'
+    return
+  }
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const created = await createWorkspaceProject({
+      title,
+      description: newProjectDesc.value.trim(),
+    })
+    newProjectTitle.value = ''
+    newProjectDesc.value = ''
+    studioNotice.value = `已创建个人项目「${created.title}」`
+    await loadProjects(created.id)
+    emit('projects-changed')
+  } catch (err: unknown) {
+    handleError(err, '创建项目失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleCreatePassage(): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || busy.value) return
+  const chapter = chapterTitle.value.trim()
+  const content = passageContent.value.trim()
+  if (!chapter || !content) {
+    studioError.value = '请填写章节名称和原文内容'
+    return
+  }
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const created = await createSourcePassage(pid, {
+      chapterTitle: chapter,
+      location: passageLocation.value.trim(),
+      content,
+    })
+    chapterTitle.value = ''
+    passageLocation.value = ''
+    passageContent.value = ''
+    manualPassageId.value = created.id
+    studioNotice.value = '已保存只读原文片段，可执行规则抽题或手工圈选挖空'
+    await loadDetail(pid)
+  } catch (err: unknown) {
+    handleError(err, '保存原文片段失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleExtract(passage: SourcePassageItem): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const res = await extractPassageCandidates(pid, passage.id)
+    if (res.gapReason) {
+      studioNotice.value = res.gapReason
+    } else {
+      studioNotice.value = `规则抽取新增 ${res.created.length} 道候选（跳过重复 ${res.skipped} 道）`
+    }
+    await loadDetail(pid)
+  } catch (err: unknown) {
+    handleError(err, '规则抽取失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleToggleConflict(passage: SourcePassageItem): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const nextConflict = !passage.hasConflict
+    const res = await updatePassageConflict(pid, passage.id, {
+      hasConflict: nextConflict,
+      conflictNote: nextConflict ? '发现例外条款或版本冲突，待人工核对' : '',
+    })
+    studioNotice.value = nextConflict
+      ? `已标记原文冲突，自动挂起 ${res.suspendedCount} 道关联题目`
+      : '已解除原文冲突标记，可重新审核挂起题目'
+    await loadDetail(pid)
+    emit('projects-changed')
+  } catch (err: unknown) {
+    handleError(err, '更新冲突状态失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleDeletePassage(passage: SourcePassageItem): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const res = await deleteSourcePassage(pid, passage.id)
+    studioNotice.value = `已删除原文并撤销 ${res.removedQuestions} 道依赖题目`
+    await loadDetail(pid)
+    emit('projects-changed')
+  } catch (err: unknown) {
+    handleError(err, '删除原文失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleCreateManualQuestion(): Promise<void> {
+  const pid = detail.value?.project.id
+  const match = manualMatchInfo.value
+  if (!pid || !manualPassageId.value || !match.valid || busy.value) return
+  const keypoint = manualKeypoint.value.trim()
+  if (!keypoint) {
+    studioError.value = '请填写考点名称'
+    return
+  }
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    await createReviewQuestion(pid, {
+      passageId: manualPassageId.value,
+      keypointTitle: keypoint,
+      startOffset: match.startOffset,
+      endOffset: match.endOffset,
+      reason: manualReason.value.trim(),
+      submitForReview: true,
+    })
+    manualKeypoint.value = ''
+    manualAnswerText.value = ''
+    manualReason.value = ''
+    studioNotice.value = '已创建并通过原文回读检查，进入待审核队列'
+    await loadDetail(pid)
+  } catch (err: unknown) {
+    handleError(err, '创建题目失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function handleTransition(
+  question: ReviewQuestionItem,
+  action: 'submit' | 'approve' | 'reject' | 'suspend' | 'reopen',
+): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || busy.value) return
+  busy.value = true
+  studioError.value = null
+  studioNotice.value = null
+  try {
+    const note = (noteByQuestion.value[question.id] ?? '').trim()
+    const updated = await transitionReviewQuestion(pid, question.id, {
+      action,
+      note,
+      expectedVersion: question.version,
+    })
+    noteByQuestion.value[question.id] = ''
+    studioNotice.value = `题目「${updated.keypointTitle}」状态已更新为：${STATUS_LABELS[updated.status]}`
+    await loadDetail(pid)
+    if (action === 'approve' || action === 'suspend') {
+      emit('projects-changed')
+    }
+  } catch (err: unknown) {
+    handleError(err, '审核状态变更失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+function toggleAudit(qid: string): void {
+  expandedAudit.value = {
+    ...expandedAudit.value,
+    [qid]: !expandedAudit.value[qid],
+  }
+}
+
+onMounted(() => {
+  void loadProjects()
+})
+
+onBeforeUnmount(() => {
+  loadSeq += 1
+  controller?.abort()
+})
+</script>
+
+<template>
+  <section class="studio-page" aria-label="考点抽取与审核工作台">
+    <div v-if="studioNotice" class="inline-notice" role="status">
+      <span>{{ studioNotice }}</span>
+      <button type="button" class="btn btn-ghost btn-sm" @click="studioNotice = null">
+        关闭
+      </button>
+    </div>
+
+    <div v-if="studioError" class="inline-error" role="alert">
+      <span>{{ studioError }}</span>
+      <button type="button" class="btn btn-ghost btn-sm" @click="studioError = null">
+        关闭
+      </button>
+    </div>
+
+    <!-- Personal project selector & creator -->
+    <section class="card studio-card" aria-label="个人项目">
+      <div class="section-header">
+        <h2 class="section-title">个人项目与审核流</h2>
+        <span class="pill pill-muted">无外部模型 · 规则校验</span>
+      </div>
+
+      <div v-if="workspaceProjects.length > 0" class="chip-scroll" role="group" aria-label="选择个人项目">
+        <button
+          v-for="p in workspaceProjects"
+          :key="p.id"
+          type="button"
+          class="chip"
+          :class="{ active: p.id === selectedProjectId }"
+          @click="selectedProjectId = p.id; void loadDetail(p.id)"
+        >
+          {{ p.title }}（已发布 {{ p.counts.approved }}）
+        </button>
+      </div>
+
+      <form class="studio-form" @submit.prevent="handleCreateProject">
+        <input
+          v-model="newProjectTitle"
+          type="text"
+          class="answer-input"
+          name="newProjectTitle"
+          placeholder="新建个人项目名称（如：合成法规练习）"
+          :disabled="busy"
+        />
+        <div class="studio-inline-row">
+          <input
+            v-model="newProjectDesc"
+            type="text"
+            class="answer-input"
+            name="newProjectDesc"
+            placeholder="项目说明（选填）"
+            :disabled="busy"
+          />
+          <button type="submit" class="btn btn-primary btn-sm" :disabled="busy">
+            <FolderPlus :size="15" />
+            <span>新建项目</span>
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <div v-if="loadingList || loadingDetail" class="card state-card">
+      <div class="state-icon">
+        <RefreshCw :size="20" class="spin" />
+      </div>
+      <p class="state-desc">正在加载审核工作台...</p>
+    </div>
+
+    <div v-else-if="!detail" class="card state-card">
+      <div class="state-icon">
+        <ShieldCheck :size="22" />
+      </div>
+      <h3 class="state-title">先创建一个个人项目</h3>
+      <p class="state-desc">
+        录入原文片段后可通过确定性规则或手工圈选生成挖空题，经程序回读核验与人工审核后发布到个人练习题库。
+      </p>
+    </div>
+
+    <template v-else>
+      <!-- Summary bar & quick jump to practice -->
+      <section class="card studio-card">
+        <div class="chapter-row">
+          <div>
+            <div class="kpi-label">当前审核项目</div>
+            <h3 class="section-title" style="margin-top: 2px">{{ detail.project.title }}</h3>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="detail.project.counts.approved === 0"
+            @click="emit('open-practice', detail.project.id)"
+          >
+            <span>去练习 ({{ detail.project.counts.approved }})</span>
+            <ArrowRight :size="14" />
+          </button>
+        </div>
+        <div class="studio-counts-row">
+          <span class="pill pill-muted">原文 {{ detail.passages.length }}</span>
+          <span class="pill pill-amber">待审 {{ detail.project.counts.pending_review }}</span>
+          <span class="pill pill-green">已发布 {{ detail.project.counts.approved }}</span>
+          <span class="pill pill-red">挂起 {{ detail.project.counts.suspended }}</span>
+        </div>
+      </section>
+
+      <!-- Add read-only source passage -->
+      <section class="card studio-card" aria-label="录入原文片段">
+        <div class="section-header">
+          <h3 class="section-title">1. 录入只读原文片段</h3>
+          <span class="section-meta">逐字证据基线</span>
+        </div>
+
+        <form class="studio-form" @submit.prevent="handleCreatePassage">
+          <div class="studio-inline-row">
+            <input
+              v-model="chapterTitle"
+              type="text"
+              class="answer-input"
+              name="chapterTitle"
+              placeholder="章节名称（如：期限规则）"
+              :disabled="busy"
+            />
+            <input
+              v-model="passageLocation"
+              type="text"
+              class="answer-input"
+              name="passageLocation"
+              placeholder="出处定位（选填）"
+              :disabled="busy"
+            />
+          </div>
+          <textarea
+            v-model="passageContent"
+            class="answer-input studio-textarea"
+            name="passageContent"
+            rows="3"
+            placeholder="粘贴合成原文片段（支持【术语】、称为/是指定义、数量时限自动抽取，或后续手工圈选）..."
+            :disabled="busy"
+          />
+          <button type="submit" class="btn btn-secondary btn-block" :disabled="busy">
+            <FilePlus2 :size="15" />
+            <span>保存原文片段</span>
+          </button>
+        </form>
+
+        <div v-if="detail.passages.length > 0" class="studio-list">
+          <article
+            v-for="p in detail.passages"
+            :key="p.id"
+            class="studio-item"
+          >
+            <div class="question-row-top">
+              <div class="question-tags">
+                <span class="pill pill-muted">{{ p.chapterTitle }}</span>
+                <span v-if="p.hasConflict" class="pill pill-red">存在冲突</span>
+                <span v-else class="pill pill-green">证据可用</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                :aria-label="`删除原文 ${p.chapterTitle}`"
+                :disabled="busy"
+                @click="handleDeletePassage(p)"
+              >
+                <Trash2 :size="14" />
+              </button>
+            </div>
+            <div class="studio-location">{{ p.location }}</div>
+            <p class="studio-source-text">{{ p.content }}</p>
+            <div class="studio-action-bar">
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="busy"
+                @click="handleExtract(p)"
+              >
+                <Sparkles :size="14" />
+                <span>规则抽取候选</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="busy"
+                @click="handleToggleConflict(p)"
+              >
+                <AlertTriangle :size="14" />
+                <span>{{ p.hasConflict ? '解除冲突' : '标记冲突' }}</span>
+              </button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- Manual cloze creator with live verbatim verification -->
+      <section v-if="detail.passages.length > 0" class="card studio-card" aria-label="手工圈选出题">
+        <div class="section-header">
+          <h3 class="section-title">2. 手工圈选原文出题</h3>
+          <span class="section-meta">程序逐字回读</span>
+        </div>
+
+        <form class="studio-form" @submit.prevent="handleCreateManualQuestion">
+          <select
+            v-model="manualPassageId"
+            class="answer-input"
+            aria-label="选择原文片段"
+            :disabled="busy"
+          >
+            <option value="" disabled>请选择原文片段</option>
+            <option v-for="p in detail.passages" :key="p.id" :value="p.id">
+              {{ p.chapterTitle }} · {{ p.content.slice(0, 24) }}
+            </option>
+          </select>
+          <div class="studio-inline-row">
+            <input
+              v-model="manualKeypoint"
+              type="text"
+              class="answer-input"
+              name="manualKeypoint"
+              placeholder="考点名称"
+              :disabled="busy"
+            />
+            <input
+              v-model="manualAnswerText"
+              type="text"
+              class="answer-input"
+              name="manualAnswerText"
+              placeholder="精确挖空答案原文"
+              :disabled="busy"
+            />
+          </div>
+          <input
+            v-model="manualReason"
+            type="text"
+            class="answer-input"
+            name="manualReason"
+            placeholder="入选理由（选填）"
+            :disabled="busy"
+          />
+          <div
+            v-if="manualMatchInfo.message"
+            class="studio-verify-hint"
+            :class="{ ok: manualMatchInfo.valid, bad: !manualMatchInfo.valid }"
+          >
+            {{ manualMatchInfo.message }}
+          </div>
+          <button
+            type="submit"
+            class="btn btn-secondary btn-block"
+            :disabled="busy || !manualMatchInfo.valid || !manualKeypoint.trim()"
+          >
+            <span>生成并提交待审核</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- Review queue & state machine -->
+      <section class="card studio-card" aria-label="审核队列">
+        <div class="section-header">
+          <h3 class="section-title">3. 审核与发布队列</h3>
+          <span class="section-meta">{{ filteredQuestions.length }} 题</span>
+        </div>
+
+        <div class="chip-scroll" role="group" aria-label="审核状态筛选">
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: statusFilter === 'all' }"
+            @click="statusFilter = 'all'"
+          >
+            全部 ({{ detail.questions.length }})
+          </button>
+          <button
+            v-for="st in (['pending_review', 'approved', 'draft', 'suspended', 'rejected'] as ReviewQuestionStatus[])"
+            :key="st"
+            type="button"
+            class="chip"
+            :class="{ active: statusFilter === st }"
+            @click="statusFilter = st"
+          >
+            {{ STATUS_LABELS[st] }} ({{ detail.project.counts[st] }})
+          </button>
+        </div>
+
+        <div v-if="filteredQuestions.length === 0" class="state-desc" style="padding: 12px 0">
+          当前筛选下暂无候选题目。
+        </div>
+
+        <div v-else class="studio-list">
+          <article
+            v-for="q in filteredQuestions"
+            :key="q.id"
+            class="studio-item"
+          >
+            <div class="question-row-top">
+              <div class="question-tags">
+                <span class="pill pill-muted">{{ q.chapterTitle }}</span>
+                <span
+                  class="pill"
+                  :class="{
+                    'pill-green': q.status === 'approved',
+                    'pill-amber': q.status === 'pending_review',
+                    'pill-red': q.status === 'suspended' || q.status === 'rejected',
+                    'pill-muted': q.status === 'draft',
+                  }"
+                >
+                  {{ STATUS_LABELS[q.status] }}
+                </span>
+                <span class="pill pill-muted">v{{ q.version }}</span>
+              </div>
+              <span class="pill" :class="q.publishable ? 'pill-green' : 'pill-red'">
+                {{ q.publishable ? '回读通过' : '发布受阻' }}
+              </span>
+            </div>
+
+            <div class="studio-keypoint">{{ q.keypointTitle }}</div>
+            <p class="studio-preview">
+              <span>{{ q.before }}</span>
+              <mark class="studio-highlight">{{ q.answer }}</mark>
+              <span>{{ q.after }}</span>
+            </p>
+            <div v-if="q.reason" class="studio-location">入选理由：{{ q.reason }}</div>
+            <div v-if="q.blockReasons.length > 0" class="studio-block-box" role="alert">
+              拦截原因：{{ q.blockReasons.join('；') }}
+            </div>
+
+            <input
+              v-model="noteByQuestion[q.id]"
+              type="text"
+              class="answer-input studio-note-input"
+              placeholder="审核备注或争议说明（选填）"
+              :disabled="busy"
+            />
+
+            <div class="studio-action-bar">
+              <button
+                v-if="q.status === 'draft'"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="busy"
+                @click="handleTransition(q, 'submit')"
+              >
+                <span>提交审核</span>
+              </button>
+              <button
+                v-if="q.status === 'pending_review'"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="busy || !q.publishable"
+                @click="handleTransition(q, 'approve')"
+              >
+                <CheckCircle2 :size="14" />
+                <span>通过发布</span>
+              </button>
+              <button
+                v-if="q.status === 'pending_review' || q.status === 'draft'"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="busy"
+                @click="handleTransition(q, 'reject')"
+              >
+                <XCircle :size="14" />
+                <span>驳回</span>
+              </button>
+              <button
+                v-if="q.status === 'approved' || q.status === 'pending_review'"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="busy"
+                @click="handleTransition(q, 'suspend')"
+              >
+                <PauseCircle :size="14" />
+                <span>挂起争议</span>
+              </button>
+              <button
+                v-if="q.status === 'rejected' || q.status === 'suspended'"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="busy"
+                @click="handleTransition(q, 'reopen')"
+              >
+                <span>重新开启</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                @click="toggleAudit(q.id)"
+              >
+                <History :size="14" />
+                <span>日志 ({{ q.auditLogs.length }})</span>
+              </button>
+            </div>
+
+            <ul v-if="expandedAudit[q.id]" class="studio-audit-list">
+              <li v-for="log in q.auditLogs" :key="log.id">
+                <strong>{{ log.action }}</strong>：{{ log.fromStatus }} → {{ log.toStatus }}
+                <span v-if="log.note">（{{ log.note }}）</span>
+              </li>
+            </ul>
+          </article>
+        </div>
+      </section>
+    </template>
+  </section>
+</template>

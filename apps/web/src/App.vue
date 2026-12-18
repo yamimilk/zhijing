@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Layers,
   Library,
   LogOut,
@@ -30,6 +31,7 @@ import {
 } from './api'
 import AuthView from './components/AuthView.vue'
 import PracticeView from './components/PracticeView.vue'
+import ReviewStudioView from './components/ReviewStudioView.vue'
 import type {
   AuthSessionResponse,
   BankStatusFilter,
@@ -78,7 +80,9 @@ const actionError = ref<string | null>(null)
 const pendingStarRetry = ref<{ questionId: string; targetStar: boolean } | null>(null)
 
 let authSessionSeq = 0
+let projectsRequestSeq = 0
 let detailRequestSeq = 0
+let pendingSilentRefresh = false
 let sessionAbortController: AbortController | null = null
 
 const isMutationPending = computed<boolean>(
@@ -227,7 +231,9 @@ function syncProjectSummaryFromDetail(): void {
 
 function resetAuthenticatedState(notice: string | null = null): void {
   authSessionSeq += 1
+  projectsRequestSeq += 1
   detailRequestSeq += 1
+  pendingSilentRefresh = false
   sessionAbortController?.abort()
   sessionAbortController = null
   checkingAuth.value = false
@@ -360,6 +366,10 @@ async function loadProjectDetail(projectId: string): Promise<void> {
   } finally {
     if (sessionSeq === authSessionSeq && seq === detailRequestSeq) {
       loadingDetail.value = false
+      if (pendingSilentRefresh && !loadingProjects.value) {
+        pendingSilentRefresh = false
+        void refreshProjectsSilently()
+      }
     }
   }
 }
@@ -367,6 +377,7 @@ async function loadProjectDetail(projectId: string): Promise<void> {
 async function loadInitial(): Promise<void> {
   if (!currentUser.value) return
   const sessionSeq = authSessionSeq
+  const listSeq = ++projectsRequestSeq
   const signal = sessionAbortController?.signal
   loadingProjects.value = true
   projectsError.value = null
@@ -374,7 +385,7 @@ async function loadInitial(): Promise<void> {
 
   try {
     const list = await fetchProjects(signal)
-    if (sessionSeq !== authSessionSeq) return
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq) return
     projects.value = list
     const first = list[0]
     if (first) {
@@ -390,15 +401,19 @@ async function loadInitial(): Promise<void> {
       projectDetail.value = null
     }
   } catch (err: unknown) {
-    if (sessionSeq !== authSessionSeq || isAbortError(err)) return
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq || isAbortError(err)) return
     if (isUnauthorizedError(err)) {
       handleUnauthorized(getErrorMessage(err), sessionSeq)
       return
     }
     projectsError.value = getErrorMessage(err, '项目列表加载失败，请重试')
   } finally {
-    if (sessionSeq === authSessionSeq) {
+    if (sessionSeq === authSessionSeq && listSeq === projectsRequestSeq) {
       loadingProjects.value = false
+      if (pendingSilentRefresh && !loadingDetail.value) {
+        pendingSilentRefresh = false
+        void refreshProjectsSilently()
+      }
     }
   }
 }
@@ -638,6 +653,61 @@ function switchTab(tab: NavTab): void {
   activeTab.value = tab
 }
 
+async function handleOpenPracticeForProject(projectId: string): Promise<void> {
+  activeSession.value = null
+  activeTab.value = 'practice'
+  selectedProjectId.value = projectId
+  await loadInitial()
+}
+
+async function refreshProjectsSilently(): Promise<void> {
+  if (!currentUser.value) return
+  if (loadingProjects.value || loadingDetail.value) {
+    pendingSilentRefresh = true
+    return
+  }
+  const sessionSeq = authSessionSeq
+  const listSeq = ++projectsRequestSeq
+  const signal = sessionAbortController?.signal
+  try {
+    const list = await fetchProjects(signal)
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq) return
+    projects.value = list
+    const targetId =
+      selectedProjectId.value &&
+      list.some((item) => item.id === selectedProjectId.value)
+        ? selectedProjectId.value
+        : list[0]?.id ?? ''
+    selectedProjectId.value = targetId
+    if (targetId) {
+      if (loadingDetail.value) {
+        pendingSilentRefresh = true
+        return
+      }
+      const detailSnapshot = detailRequestSeq
+      const detail = await fetchProjectDetail(targetId, signal)
+      if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq) return
+      if (loadingDetail.value) {
+        pendingSilentRefresh = true
+        return
+      }
+      if (detailRequestSeq !== detailSnapshot) {
+        void refreshProjectsSilently()
+        return
+      }
+      projectDetail.value = detail
+      syncProjectSummaryFromDetail()
+    } else if (!loadingDetail.value) {
+      projectDetail.value = null
+    }
+  } catch (err: unknown) {
+    if (sessionSeq !== authSessionSeq || listSeq !== projectsRequestSeq || isAbortError(err)) return
+    if (isUnauthorizedError(err)) {
+      handleUnauthorized(getErrorMessage(err), sessionSeq)
+    }
+  }
+}
+
 function resetBankFilters(): void {
   bankQuery.value = ''
   bankChapterId.value = 'all'
@@ -729,7 +799,11 @@ onMounted(() => {
       <div class="top-bar-right">
         <span class="demo-badge">
           <span class="demo-dot" />
-          演示资料
+          {{
+            currentUser && projectDetail && projectDetail.isDemo === false
+              ? '个人项目'
+              : '演示资料'
+          }}
         </span>
 
         <div
@@ -1298,7 +1372,16 @@ onMounted(() => {
         </div>
       </template>
 
-      <!-- Tab 4: 统计 -->
+      <!-- Tab 4: 审核工作台 -->
+      <ReviewStudioView
+        v-else-if="activeTab === 'studio'"
+        :key="`studio-${currentUser.id}`"
+        @unauthorized="handleUnauthorized"
+        @projects-changed="void refreshProjectsSilently()"
+        @open-practice="handleOpenPracticeForProject"
+      />
+
+      <!-- Tab 5: 统计 -->
       <template v-else-if="activeTab === 'stats'">
         <section class="card stats-hero-card" aria-label="掌握统计">
           <div class="chapter-row">
@@ -1447,6 +1530,17 @@ onMounted(() => {
         <span v-if="stats.wrong > 0" class="nav-badge">
           {{ stats.wrong > 99 ? '99+' : stats.wrong }}
         </span>
+      </button>
+
+      <button
+        type="button"
+        class="nav-item"
+        :class="{ active: activeTab === 'studio' }"
+        :aria-current="activeTab === 'studio' ? 'page' : undefined"
+        @click="switchTab('studio')"
+      >
+        <ClipboardCheck :size="20" />
+        <span>审核</span>
       </button>
 
       <button
