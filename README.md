@@ -1,6 +1,6 @@
 # 知径 · Zhijing
 
-移动优先的通用资料刷题应用。P2 使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本地使用，访问同一实例的浏览器共享演示档案。两个项目的题目来自 apps/api/demo.json，练习、错题与收藏状态存入 PostgreSQL。未实现用户登录、上传解析或 AI 出题。
+移动优先的通用资料刷题应用，使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本机或可信内网使用。已实现多账号登录与数据隔离、合成演示题库（apps/api/demo.json）、资料上传解析（TXT / Markdown / DOCX / PDF）、规则考点抽取、原文证据校验与人工审核，审核通过的题目进入练习、错题与收藏。AI 模型生成候选正在 P4 实施。
 
 ## 首次启动
 
@@ -27,6 +27,6 @@ npm run dev
 
 npm test 运行 pytest、原 Node 契约、浏览器联调和静态原型回归。测试使用随机 PostgreSQL schema，要求建 schema 权限。Windows 默认 Edge，Linux 默认 Google Chrome，可设置 BROWSER_PATH。仅测 Python 接口可运行 node scripts/python.mjs pytest tests/test_contract.py tests/test_storage.py。
 
-[P3 规划与分工变更](docs/P3-plan.md) · [两轮复盘](docs/P1-P2-retrospective.md) · [提交流程](CONTRIBUTING.md) · [助手约定](AGENTS.md) · [设计评审](刷题软件设计与交叉评审.md)
+[P4 规划与分工变更](docs/P4-plan.md) · [P3 规划](docs/P3-plan.md) · [两轮复盘](docs/P1-P2-retrospective.md) · [提交流程](CONTRIBUTING.md) · [助手约定](AGENTS.md) · [设计评审](刷题软件设计与交叉评审.md)
 
 app/ 和知径.html 是旧版原型，使用独立的浏览器存储。正式网页位于 apps/web，服务位于 apps/api。
