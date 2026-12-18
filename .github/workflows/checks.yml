@@ -28,6 +28,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci --ignore-scripts
+      - run: npm run build
       - run: npm test
         env:
           BROWSER_PATH: /usr/bin/google-chrome

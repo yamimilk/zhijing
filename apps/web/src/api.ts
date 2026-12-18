@@ -1,0 +1,106 @@
+import type {
+  AnswerResponse,
+  ProjectDetail,
+  ProjectSummary,
+  StarResponse,
+} from './types'
+
+export class ApiError extends Error {
+  status?: number
+
+  constructor(message: string, status?: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+interface ErrorPayload {
+  error?: unknown
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  let response: Response
+  try {
+    const headers = new Headers(init?.headers)
+    headers.set('Accept', 'application/json')
+    if (init?.body !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+    response = await fetch(url, { ...init, headers })
+  } catch {
+    throw new ApiError('网络连接失败，请检查服务是否启动后重试')
+  }
+
+  const rawText = await response.text()
+  let parsed: unknown = null
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText)
+    } catch {
+      if (!response.ok) {
+        throw new ApiError(`请求失败（HTTP ${response.status}）`, response.status)
+      }
+      throw new ApiError('服务端返回的数据格式无效', response.status)
+    }
+  }
+
+  if (!response.ok) {
+    const serverError =
+      parsed && typeof parsed === 'object' && 'error' in parsed
+        ? (parsed as ErrorPayload).error
+        : undefined
+    const message =
+      typeof serverError === 'string' && serverError.trim().length > 0
+        ? serverError
+        : `请求失败（HTTP ${response.status}）`
+    throw new ApiError(message, response.status)
+  }
+
+  return parsed as T
+}
+
+export function getErrorMessage(err: unknown, fallback = '加载失败，请重试'): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message
+  }
+  return fallback
+}
+
+export function fetchProjects(): Promise<ProjectSummary[]> {
+  return requestJson<ProjectSummary[]>('/api/projects')
+}
+
+export function fetchProjectDetail(projectId: string): Promise<ProjectDetail> {
+  return requestJson<ProjectDetail>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+  )
+}
+
+export function submitQuestionAnswer(
+  projectId: string,
+  questionId: string,
+  answer: string,
+): Promise<AnswerResponse> {
+  return requestJson<AnswerResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/answer`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ answer }),
+    },
+  )
+}
+
+export function updateQuestionStar(
+  projectId: string,
+  questionId: string,
+  star: boolean,
+): Promise<StarResponse> {
+  return requestJson<StarResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/star`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ star }),
+    },
+  )
+}
