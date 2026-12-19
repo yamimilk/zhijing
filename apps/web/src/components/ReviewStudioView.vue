@@ -46,6 +46,7 @@ import type {
   WorkspaceDetail,
   WorkspaceProjectSummary,
 } from '../types'
+import LearningPanel, { type QuestionKind } from './LearningPanel.vue'
 
 const props = defineProps<{
   userId: string
@@ -90,6 +91,54 @@ const replacingDocId = ref<string | null>(null)
 const statusFilter = ref<'all' | ReviewQuestionStatus>('all')
 const noteByQuestion = ref<Record<string, string>>({})
 const expandedAudit = ref<Record<string, boolean>>({})
+
+// Learning management panel integration
+const learningPanelRef = ref<InstanceType<typeof LearningPanel> | null>(null)
+const learningBlockByQuestion = ref<Record<string, string[]>>({})
+const formattingQuestionId = ref<string | null>(null)
+
+const QUESTION_KIND_META: Record<QuestionKind, { label: string; desc: string }> = {
+  cloze: { label: '挖空', desc: '原文精确挖空作答' },
+  single: { label: '单选', desc: '用原文片段其他词作选项' },
+  multi: { label: '多选', desc: '按原答案不同字符集合' },
+  judge: { label: '判断', desc: '核对拟填词是否符合原文' },
+  short: { label: '简答', desc: '原文默写' },
+  card: { label: '卡片', desc: '卡片自评' },
+}
+
+const QUESTION_KIND_LIST: QuestionKind[] = [
+  'cloze',
+  'single',
+  'multi',
+  'judge',
+  'short',
+  'card',
+]
+
+function getQuestionKind(q: ReviewQuestionItem): QuestionKind {
+  const raw = (q as ReviewQuestionItem & { kind?: unknown }).kind
+  if (typeof raw === 'string' && raw in QUESTION_KIND_META) {
+    return raw as QuestionKind
+  }
+  return 'cloze'
+}
+
+function getCombinedBlockReasons(q: ReviewQuestionItem): string[] {
+  const base = Array.isArray(q.blockReasons) ? q.blockReasons : []
+  const extra = learningBlockByQuestion.value[q.id] ?? []
+  if (extra.length === 0) return base
+  const merged = [...base]
+  for (const reason of extra) {
+    if (!merged.includes(reason)) {
+      merged.push(reason)
+    }
+  }
+  return merged
+}
+
+function isQuestionPublishable(q: ReviewQuestionItem): boolean {
+  return q.publishable && (learningBlockByQuestion.value[q.id]?.length ?? 0) === 0
+}
 
 // PR09: AI generation status & results
 interface LlmGenerateResultState {
@@ -278,6 +327,8 @@ function resetProjectScopedForms(): void {
   expandedAudit.value = {}
   replacingDocId.value = null
   lastLlmResult.value = null
+  learningBlockByQuestion.value = {}
+  formattingQuestionId.value = null
 }
 
 async function loadLlmStatus(): Promise<LlmStatusResponse | null> {
@@ -307,7 +358,7 @@ async function loadLlmStatus(): Promise<LlmStatusResponse | null> {
   }
 }
 
-async function loadDetail(pid: string): Promise<void> {
+async function loadDetail(pid: string, silent = false): Promise<void> {
   const seq = ++loadSeq
   controller?.abort()
   controller = new AbortController()
@@ -318,11 +369,13 @@ async function loadDetail(pid: string): Promise<void> {
     studioNotice.value = null
   }
   formOwnerProjectId = pid
-  if (detail.value?.project.id !== pid) {
-    detail.value = null
+  if (!silent) {
+    if (detail.value?.project.id !== pid) {
+      detail.value = null
+    }
+    loadingDetail.value = true
+    studioError.value = null
   }
-  loadingDetail.value = true
-  studioError.value = null
   try {
     const res = await fetchWorkspaceDetail(pid, controller.signal)
     if (seq !== loadSeq) return
@@ -341,10 +394,12 @@ async function loadDetail(pid: string): Promise<void> {
     }
   } catch (err: unknown) {
     if (seq !== loadSeq) return
-    detail.value = null
+    if (!silent) {
+      detail.value = null
+    }
     handleError(err, '审核工作台数据加载失败')
   } finally {
-    if (seq === loadSeq) {
+    if (seq === loadSeq && !silent) {
       loadingDetail.value = false
     }
   }
@@ -841,6 +896,53 @@ function toggleAudit(qid: string): void {
   }
 }
 
+function handleLearningRefresh(): void {
+  const pid = detail.value?.project.id
+  if (!pid || formOwnerProjectId !== pid) return
+  void loadDetail(pid, true)
+}
+
+function handleLearningUnauthorized(message: string): void {
+  emit('unauthorized', message)
+}
+
+function handleLearningBlockers(blockers: Record<string, string[]>): void {
+  learningBlockByQuestion.value = blockers
+}
+
+async function handleStudioQuestionFormat(
+  question: ReviewQuestionItem,
+  event: Event,
+): Promise<void> {
+  const select = event.target as HTMLSelectElement | null
+  if (!select) return
+  const prevKind = getQuestionKind(question)
+  const rawNext = select.value
+  const nextKind: QuestionKind =
+    rawNext in QUESTION_KIND_META ? (rawNext as QuestionKind) : 'cloze'
+  if (nextKind === prevKind) return
+  if (question.status !== 'pending_review') {
+    select.value = prevKind
+    return
+  }
+  const panel = learningPanelRef.value
+  if (!panel) {
+    select.value = prevKind
+    return
+  }
+  formattingQuestionId.value = question.id
+  try {
+    const ok = await panel.formatQuestion(question.id, nextKind)
+    if (!ok) {
+      select.value = prevKind
+    }
+  } finally {
+    if (formattingQuestionId.value === question.id) {
+      formattingQuestionId.value = null
+    }
+  }
+}
+
 watch(
   () => props.userId,
   (nextId, prevId) => {
@@ -1004,11 +1106,23 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
+      <!-- Learning management panel -->
+      <LearningPanel
+        :key="detail.project.id"
+        ref="learningPanelRef"
+        :project-id="detail.project.id"
+        :passages="detail.passages"
+        :questions="detail.questions"
+        @refresh="handleLearningRefresh"
+        @unauthorized="handleLearningUnauthorized"
+        @blockers-changed="handleLearningBlockers"
+      />
+
       <!-- Document library upload & parser (P3-3) -->
       <section class="card studio-card" aria-label="资料库上传与解析">
         <div class="section-header">
           <h3 class="section-title">0. 资料库上传与解析</h3>
-          <span class="section-meta">TXT / MD / DOCX / PDF · ≤5MB</span>
+          <span class="section-meta">TXT / MD / DOCX / PDF · ≤50MB</span>
         </div>
 
         <input
@@ -1038,7 +1152,7 @@ onBeforeUnmount(() => {
           <span>上传并解析资料</span>
         </button>
         <div class="studio-location">
-          原件按哈希冻结并存于本机私有目录（不提交 Git），加密/扫描件与表格风险项自动隔离。
+          原件按哈希冻结并存于本机私有目录（不提交 Git），单文件上限 50MB；扫描件 OCR 文本需人工确认后再入库发布，加密件与表格风险项自动隔离。
         </div>
 
         <div v-if="detail.documents.length > 0" class="studio-list">
@@ -1078,6 +1192,9 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="doc.parseError" class="studio-block-box" role="status">
               {{ doc.parseError }}
+            </div>
+            <div v-if="doc.parseStatus === 'needs_review'" class="studio-location">
+              扫描件 OCR 或待核查文本需人工核对原文后再确认出题与发布。
             </div>
             <div class="studio-action-bar">
               <button
@@ -1384,9 +1501,12 @@ onBeforeUnmount(() => {
                   {{ STATUS_LABELS[q.status] }}
                 </span>
                 <span class="pill pill-muted">v{{ q.version }}</span>
+                <span class="pill pill-muted">
+                  {{ QUESTION_KIND_META[getQuestionKind(q)].label }}
+                </span>
               </div>
-              <span class="pill" :class="q.publishable ? 'pill-green' : 'pill-red'">
-                {{ q.publishable ? '回读通过' : '发布受阻' }}
+              <span class="pill" :class="isQuestionPublishable(q) ? 'pill-green' : 'pill-red'">
+                {{ isQuestionPublishable(q) ? '回读通过' : '发布受阻' }}
               </span>
             </div>
 
@@ -1395,10 +1515,34 @@ onBeforeUnmount(() => {
               <span>{{ q.before }}</span>
               <mark class="studio-highlight">{{ q.answer }}</mark>
               <span>{{ q.after }}</span>
+              <span v-if="q.options?.length"><br />备选项 · {{ q.options.join('、') }}</span>
+              <span v-if="q.proposal"><br />判断拟填 · {{ q.proposal }}</span>
             </p>
+            <div class="studio-kind-row">
+              <label class="studio-location" :for="`studio-kind-${q.id}`">题型</label>
+              <select
+                :id="`studio-kind-${q.id}`"
+                class="answer-input studio-kind-select"
+                :value="getQuestionKind(q)"
+                :disabled="
+                  busy ||
+                  formattingQuestionId === q.id ||
+                  q.status !== 'pending_review'
+                "
+                :aria-label="`切换题目 ${q.keypointTitle} 的题型`"
+                @change="handleStudioQuestionFormat(q, $event)"
+              >
+                <option v-for="k in QUESTION_KIND_LIST" :key="k" :value="k">
+                  {{ QUESTION_KIND_META[k].label }} · {{ QUESTION_KIND_META[k].desc }}
+                </option>
+              </select>
+              <span v-if="q.status !== 'pending_review'" class="studio-location">
+                仅待审可切
+              </span>
+            </div>
             <div v-if="q.reason" class="studio-location">入选理由：{{ q.reason }}</div>
-            <div v-if="q.blockReasons.length > 0" class="studio-block-box" role="alert">
-              拦截原因：{{ q.blockReasons.join('；') }}
+            <div v-if="getCombinedBlockReasons(q).length > 0" class="studio-block-box" role="alert">
+              拦截原因：{{ getCombinedBlockReasons(q).join('；') }}
             </div>
 
             <input
@@ -1423,7 +1567,7 @@ onBeforeUnmount(() => {
                 v-if="q.status === 'pending_review'"
                 type="button"
                 class="btn btn-primary btn-sm"
-                :disabled="busy || !q.publishable"
+                :disabled="busy || !isQuestionPublishable(q)"
                 @click="handleTransition(q, 'approve')"
               >
                 <CheckCircle2 :size="14" />
@@ -1540,5 +1684,22 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.studio-kind-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.studio-kind-select {
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 </style>

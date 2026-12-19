@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy.dialects.postgresql import insert
 
+from starlette.concurrency import run_in_threadpool
 from . import llm
 from .auth import now_utc
 from .database import (
@@ -97,17 +98,21 @@ async def _read_upload_bytes(request: Request) -> bytes:
     if content_length:
         try:
             if int(content_length) > MAX_UPLOAD_BYTES:
-                raise HTTPException(413, "文件大小超过 5 MB 限制")
+                raise HTTPException(413, "文件大小超过 50 MB 限制")
         except ValueError:
             pass
     buf = bytearray()
     async for chunk in request.stream():
         if len(buf) + len(chunk) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "文件大小超过 5 MB 限制")
+            raise HTTPException(413, "文件大小超过 50 MB 限制")
         buf.extend(chunk)
     if not buf:
         raise HTTPException(400, "上传文件内容为空")
     return bytes(buf)
+
+
+from . import learning
+from .formats import presentation
 
 
 def load_user_practice_projects(engine, user_id: str) -> dict:
@@ -121,6 +126,9 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
         if not proj_rows:
             return {}
         proj_ids = [r.id for r in proj_rows]
+        excluded = set()
+        for pid in proj_ids:
+            excluded.update(learning.excluded_ids(conn, pid))
         q_rows = conn.execute(
             sa.select(
                 review_questions,
@@ -152,7 +160,8 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
 
     grouped_q: dict[str, list] = {pid: [] for pid in proj_ids}
     for row in q_rows:
-        grouped_q[row.project_id].append(row)
+        if row.passage_id not in excluded:
+            grouped_q[row.project_id].append(row)
 
     result = {}
     for p in proj_rows:
@@ -169,6 +178,7 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
                 chapterId=cid,
                 before=q.before_text,
                 after=q.after_text,
+                **presentation(q.kind, q.id, q.answer_text, q.passage_content),
                 answer=q.answer_text,
                 source=q.passage_content,
                 location=q.passage_location or f"{q.chapter_title}",
@@ -287,7 +297,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             "createdAt": _iso(row.created_at),
         }
 
-    def _serialize_question(q_row, passage_row, audits: list, *, superseded: bool = False) -> dict:
+    def _serialize_question(q_row, passage_row, audits: list, *, superseded: bool = False, cross=False) -> dict:
         effective_conflict = bool(passage_row.has_conflict) or superseded
         effective_note = (
             passage_row.conflict_note
@@ -301,8 +311,21 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             passage_has_conflict=effective_conflict,
             conflict_note=effective_note,
         )
+        extra = {"kind": q_row.kind}
+        try:
+            extra = presentation(q_row.kind, q_row.id, q_row.answer_text, passage_row.content)
+        except HTTPException as exc:
+            check["blockReasons"].append(exc.detail)
+        if cross:
+            check["blockReasons"].append("存在未决跨文档冲突")
+        if q_row.verdict and not q_row.verdict["passed"]:
+            check["blockReasons"].append("独立审核未通过：" + q_row.verdict["reason"])
+        if check["blockReasons"]:
+            check["publishable"] = False
         return {
             "id": q_row.id,
+            "verdict": q_row.verdict,
+            **extra,
             "stableId": q_row.id,
             "projectId": q_row.project_id,
             "passageId": q_row.passage_id,
@@ -455,6 +478,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 )
                 .order_by(review_questions.c.created_at.desc(), review_questions.c.id.asc())
             ).fetchall()
+            excluded = learning.excluded_ids(conn, pid)
             qids = [q.id for q in questions]
             audits_by_q: dict[str, list] = {qid: [] for qid in qids}
             if qids:
@@ -481,7 +505,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             if passage_row is not None:
                 serialized_questions.append(
                     _serialize_question(
-                        q, passage_row, audits_by_q[q.id], superseded=superseded_by_pid[passage_row.id]
+                        q, passage_row, audits_by_q[q.id], superseded=superseded_by_pid[passage_row.id],
+                        cross=q.passage_id in excluded,
                     )
                 )
 
@@ -552,7 +577,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
 
         file_hash = bytes_sha256(data)
         doc_id = new_document_id()
-        parsed = parse_document(clean_name, ext, data)
+        parsed = await run_in_threadpool(parse_document, clean_name, ext, data)
         relpath = store_private_blob(user["id"], pid, doc_id, 1, data)
         now = now_utc()
         created_passages = []
@@ -638,7 +663,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 raise HTTPException(404, "资料文件不存在")
 
         file_hash = bytes_sha256(data)
-        parsed = parse_document(clean_name, ext, data)
+        parsed = await run_in_threadpool(parse_document, clean_name, ext, data)
         now = now_utc()
         new_relpath = ""
         old_relpath = ""
@@ -1020,6 +1045,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                     project_id=pid,
                     passage_id=sid,
                     chapter_title=passage.chapter_title,
+                    verdict=({"passed": False, "reason": "需要独立模型复核"}
+                             if action == "extract_llm" else sa.null()),
                     keypoint_title=cand["keypointTitle"],
                     reason=cand["reason"],
                     start_offset=cand["startOffset"],
@@ -1053,7 +1080,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             audits = conn.execute(
                 sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
             ).fetchall()
-            created_items.append(_serialize_question(q_row, passage, audits))
+            created_items.append(_serialize_question(q_row, passage, audits,
+                                                      cross=sid in learning.excluded_ids(conn, pid)))
         return created_items
 
     @router.get("/llm/status")
@@ -1153,7 +1181,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             audits = conn.execute(
                 sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
             ).fetchall()
-        return _serialize_question(q_row, passage, audits)
+            cross = passage.id in learning.excluded_ids(conn, pid)
+        return _serialize_question(q_row, passage, audits, cross=cross)
 
     @router.patch("/projects/{pid}/questions/{qid}")
     def revise_question(
@@ -1210,6 +1239,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 sa.update(review_questions)
                 .where(review_questions.c.id == qid)
                 .values(
+                    verdict=({"passed": False, "reason": "修订后请重审"} if q_row.verdict else sa.null()),
                     keypoint_title=next_title,
                     reason=next_reason,
                     start_offset=next_start,
@@ -1241,7 +1271,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 .where(review_audit_logs.c.question_id == qid)
                 .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
             ).fetchall()
-        return _serialize_question(updated, passage, audits)
+            cross = passage.id in learning.excluded_ids(conn, pid)
+        return _serialize_question(updated, passage, audits, cross=cross)
 
     @router.post("/projects/{pid}/questions/{qid}/transition")
     def transition_question(
@@ -1290,6 +1321,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 passage_has_conflict=bool(passage.has_conflict) or superseded,
                 conflict_note=passage.conflict_note,
             )
+            if action == "approve":
+                learning.check_publication(conn, pid, q_row)
             if action == "approve" and not check["publishable"]:
                 raise HTTPException(400, "发布校验未通过：" + "；".join(check["blockReasons"]))
             if action in {"submit", "reopen"} and not check["evidenceOk"]:
@@ -1325,6 +1358,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 .where(review_audit_logs.c.question_id == qid)
                 .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
             ).fetchall()
-        return _serialize_question(updated, passage, audits)
+            cross = passage.id in learning.excluded_ids(conn, pid)
+        return _serialize_question(updated, passage, audits, cross=cross)
 
+    learning.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
     return router

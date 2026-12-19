@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 import re
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -10,8 +11,8 @@ import zlib
 
 from .database import HOME
 
-PARSER_VERSION = "local-v1"
-MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+PARSER_VERSION = "local-v2"
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
 MAX_PASSAGES_PER_DOC = 500
 MAX_PASSAGE_CHARS = 18000
@@ -649,6 +650,38 @@ def _read_pdf_content_stream(
     return raw_stream, ""
 
 
+_pdf_workers = threading.BoundedSemaphore(2)
+
+
+def _parse_standard_pdf(filename, data):
+    import json
+    import subprocess
+    import sys
+
+    try:
+        with _pdf_workers:
+            output = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("pdf_worker.py"))],
+                                    input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=180, check=True)
+        pages = json.loads(output.stdout)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return _finalize_passages([], truncated=False, risk_error="PDF 解析失败或超出资源限制，请拆分核查")
+    passages = []
+    risk = ""
+    for n, (text, scanned) in enumerate(pages, 1):
+        if scanned or "\ufffd" in text or _DISALLOWED_TEXT_CTRL_RE.search(text):
+            risk = "含扫描页、空白或异常字符，OCR 可能有误，请逐页对照原件核查"
+        for chunk in _clip_passage(_DISALLOWED_TEXT_CTRL_RE.sub("", text)):
+            if not chunk.strip():
+                continue
+            if len(passages) == MAX_PASSAGES_PER_DOC:
+                return _finalize_passages(passages, truncated=True, risk_error=risk)
+            passages.append(dict(chapterTitle=Path(filename).stem[:120] or "PDF 正文",
+                                 location=_format_location([filename], f"第 {n} 页" + (" · OCR" if scanned else "")),
+                                 content=chunk))
+    return _finalize_passages(passages, truncated=False, risk_error=risk)
+
+
 def _parse_pdf(filename: str, data: bytes) -> dict:
     if not data.startswith(b"%PDF-"):
         return {"status": "failed", "error": "文件头无效，不是合法 PDF 文档", "passages": []}
@@ -658,6 +691,8 @@ def _parse_pdf(filename: str, data: bytes) -> dict:
             "error": "检测到加密 PDF，暂不支持自动解析，请替换为未加密版本",
             "passages": [],
         }
+    if re.search(rb"startxref\s+\d+\s+%%EOF", data):
+        return _parse_standard_pdf(filename, data)
     if re.search(rb"/Type\s*/ObjStm\b", data):
         return {
             "status": "needs_review",

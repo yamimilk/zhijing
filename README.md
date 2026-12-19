@@ -2,6 +2,8 @@
 
 移动优先的通用资料刷题应用，使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本机或可信内网使用。已实现多账号登录与数据隔离、合成演示题库（apps/api/demo.json）、资料上传解析（TXT / Markdown / DOCX / PDF）、规则考点抽取、原文证据校验与人工审核，审核通过的题目进入练习题库（答错或主动收藏后再进入错题本与收藏夹）。审核工作台支持[AI 候选题生成](docs/P4-1-llm-contract.md)。未配置时保留规则抽取与手工出题。确认后才会将所选片段发送给指定接收方，结果仍需人工审核。
 
+[补充开发计划与验收范围](docs/P0-backlog.md) · [学习管理、审核模型及上传限制](docs/P0-usage.md)
+
 ## 首次启动
 
 准备 Node.js 24、Python 3.14、Docker Compose v2。Windows PowerShell 在根目录执行：

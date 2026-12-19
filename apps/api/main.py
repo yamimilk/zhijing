@@ -53,6 +53,9 @@ def _user_payload(row) -> dict:
     }
 
 
+from .formats import grade
+
+
 def create_app(engine, catalog=None):
     project_catalog = PROJECTS if catalog is None else catalog
     app = FastAPI(title="知径", version="0.4.0")
@@ -184,6 +187,7 @@ def create_app(engine, catalog=None):
                 stableId=q["stableId"],
                 version=q["version"],
                 chapterId=q["chapterId"],
+                **{k: q[k] for k in ("kind", "options", "proposal") if k in q},
                 before=q["before"],
                 after=q["after"],
                 done=same_version and record.correct is not None,
@@ -293,8 +297,9 @@ def create_app(engine, catalog=None):
     @app.post("/api/projects/{pid}/questions/{qid}/answer")
     def answer(pid: str, qid: str, body: Answer, user: dict = Depends(require_user)):
         p, q = resolve_question(user["id"], pid, qid)
-        correct = body.answer.strip() == q["answer"]
-        write(user["id"], p, q, set_answer=True, correct=correct)
+        correct = grade(q, body.answer)
+        if q.get("kind") != "card" or body.answer != "__flip__":
+            write(user["id"], p, q, set_answer=True, correct=correct)
         return dict(
             correct=correct,
             answer=q["answer"],
