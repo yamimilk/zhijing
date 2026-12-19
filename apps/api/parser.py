@@ -661,6 +661,7 @@ def _parse_standard_pdf(filename, data):
     try:
         with _pdf_workers:
             output = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("pdf_worker.py"))],
+                                    env={k: v for k, v in os.environ.items() if not k.startswith("ZHIJING_")},
                                     input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     timeout=180, check=True)
         pages = json.loads(output.stdout)

@@ -206,10 +206,10 @@ def config(kind, c, pid):
     from .profiles import selected
     uid = sql(c, "SELECT user_id FROM user_projects WHERE id=:p", p=pid).scalar()
     try:
-        model = selected(c, uid, "generate")
+        model = selected(c, uid, "generate", pid)
         if kind == "generate":
             return model if not model.reason else None
-        reviewer = selected(c, uid, "review")
+        reviewer = selected(c, uid, "review", pid)
     except HTTPException:
         return None
     if kind == "review" and not reviewer.reason and reviewer.model != model.model:

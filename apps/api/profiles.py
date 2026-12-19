@@ -20,7 +20,12 @@ def choices(c, uid):
     return dict(row._mapping) if row else {"generate": "generate", "review": "review"}
 
 
-def selected(c, uid, kind):
+def selected(c, uid, kind, pid=None):
+    if pid:
+        from .personal import resolve
+        override = resolve(c, uid, pid, kind)
+        if override:
+            return override
     cfg = profiles().get(choices(c, uid)[kind])
     if not cfg:
         raise HTTPException(409, "已选择的模型已下线，请重新配置")
