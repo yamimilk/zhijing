@@ -6,11 +6,12 @@
 |---|---|---|---|---|
 | P0–P2（PR #2 / #4 / #6） | 2026-12-18 初版 | Gemini 4 Neon 写前端；Codex 写后端并负责集成 | DeepSeek 编写后端测试并只读执行合并前检查 | Codex 复核后按授权合并 |
 | P3（PR #9 / #10 / #12 / #14） | 2026-12-18 调整 | Gemini 4 Neon 主控并完成前后端 | DeepSeek（两次调用失败，独立验证未完成，测试由 Gemini 4 Neon 编写） | Codex 审查准许后合并 |
-| P4 起（现行） | 2026-12-18 调整 | **Claude** 主控、写前端并负责集成与自测；**Codex** 写后端 | **DeepSeek** 编写并执行测试 | **Claude 与 Codex 交叉审查**双方无阻断项、DeepSeek 测试验证完成、最新提交 CI 全绿后，由 Claude 执行 Merge commit 合并 |
+| P4 初始安排 | 2026-12-18 调整 | **Claude** 主控、写前端并负责集成与自测；**Codex** 写后端 | **DeepSeek** 编写并执行测试 | **Claude 与 Codex 交叉审查**双方无阻断项、DeepSeek 测试验证完成、最新提交 CI 全绿后，由 Claude 执行 Merge commit 合并 |
+| P4 现行 | 2026-12-19 | Codex 主控、后端与集成，Gemini 4 Neon 写前端 | DeepSeek 编写并运行测试 | Codex 审前端，Gemini 审后端，双方无阻断且测试和最新 CI 通过，Codex 保留提交合入 |
 
 上表是摘要，历史分工原文以 `AGENTS.md` 与 `CONTRIBUTING.md` 的「分工变更记录」为准。DeepSeek 调用失败时不算验证完成：须在 PR 中如实标明，并由用户明确同意后才能合入。
 
-协作方式：通过本机 agent-cast 技能调用 Codex 与 DeepSeek Harness（2026-12-18 实测均可连通；Gemini CLI 因客户端停止支持未通过，不参与）。每次调用的结论、失败与修复都写进对应 PR 评论。AI 评论不等于 GitHub 独立账号 Approve。
+协作方式：通过本机 agent-cast 技能调用 Antigravity（Gemini 4 Neon）与 DeepSeek Harness（2026-12-18 实测均可连通；Gemini CLI 因客户端停止支持未通过，不参与）。每次调用的结论、失败与修复都写进对应 PR 评论。AI 评论不等于 GitHub 独立账号 Approve。
 
 ## 2. 开发清单对照
 
