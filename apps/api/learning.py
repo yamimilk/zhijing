@@ -202,11 +202,16 @@ def manage(c, pid, sources, action, data):
         raise HTTPException(400, "未知操作")
 
 
-def config(kind):
-    model = llm.settings()
-    if kind == "generate":
-        return model if not model.reason else None
-    reviewer = llm.settings("ZHIJING_REVIEW_")
+def config(kind, c, pid):
+    from .profiles import selected
+    uid = sql(c, "SELECT user_id FROM user_projects WHERE id=:p", p=pid).scalar()
+    try:
+        model = selected(c, uid, "generate")
+        if kind == "generate":
+            return model if not model.reason else None
+        reviewer = selected(c, uid, "review")
+    except HTTPException:
+        return None
     if kind == "review" and not reviewer.reason and reviewer.model != model.model:
         return reviewer
 
@@ -244,8 +249,8 @@ def panel(c, pid, sources):
         FROM learning_jobs WHERE project_id=:p ORDER BY created DESC""", p=pid)]
     return dict(chapters=list(chapters(c, pid).values()), points=points, conflicts=list(pairs.values()),
                 coverage=coverage, checks=checks, jobs=jobs,
-                modelHost=getattr(config("generate"), "host", ""),
-                reviewHost=getattr(config("review"), "host", ""))
+                modelHost=getattr(config("generate", c, pid), "host", ""),
+                reviewHost=getattr(config("review", c, pid), "host", ""))
 
 
 def install(router, engine, require_user, owner, lock, spans, store):

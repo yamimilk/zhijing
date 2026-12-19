@@ -4,6 +4,8 @@
 
 [补充开发计划与验收范围](docs/P0-backlog.md) · [学习管理、审核模型及上传限制](docs/P0-usage.md)
 
+[P1 项目、题库、模拟考试、趋势和模型配置](docs/P1-usage.md)
+
 ## 首次启动
 
 准备 Node.js 24、Python 3.14、Docker Compose v2。Windows PowerShell 在根目录执行：

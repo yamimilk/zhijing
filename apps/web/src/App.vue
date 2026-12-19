@@ -32,6 +32,8 @@ import {
 import AuthView from './components/AuthView.vue'
 import PracticeView from './components/PracticeView.vue'
 import ReviewStudioView from './components/ReviewStudioView.vue'
+import ExamPanel from './components/ExamPanel.vue'
+import TrendPanel from './components/TrendPanel.vue'
 import type {
   AuthSessionResponse,
   BankStatusFilter,
@@ -1037,6 +1039,8 @@ onMounted(() => {
           </div>
         </section>
 
+        <ExamPanel :key="projectDetail.id" :project="projectDetail" @refresh="void refreshProjectsSilently()" />
+
         <!-- 3 quick entry cards -->
         <section class="quick-grid" aria-label="快捷入口">
           <button
@@ -1384,6 +1388,7 @@ onMounted(() => {
 
       <!-- Tab 5: 统计 -->
       <template v-else-if="activeTab === 'stats'">
+        <TrendPanel :key="projectDetail.id" :project="projectDetail" />
         <section class="card stats-hero-card" aria-label="掌握统计">
           <div class="chapter-row">
             <div>

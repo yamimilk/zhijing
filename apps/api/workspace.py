@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy.dialects.postgresql import insert
 
 from starlette.concurrency import run_in_threadpool
-from . import llm
+from . import llm, profiles, bank
 from .auth import now_utc
 from .database import (
     review_audit_logs,
@@ -120,7 +120,7 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
     with engine.connect() as conn:
         proj_rows = conn.execute(
             sa.select(user_projects)
-            .where(user_projects.c.user_id == user_id)
+            .where(user_projects.c.user_id == user_id, user_projects.c.archived.is_(False))
             .order_by(user_projects.c.created_at.asc(), user_projects.c.id.asc())
         ).fetchall()
         if not proj_rows:
@@ -180,6 +180,7 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
                 after=q.after_text,
                 **presentation(q.kind, q.id, q.answer_text, q.passage_content),
                 answer=q.answer_text,
+                keypoint=q.keypoint_title,
                 source=q.passage_content,
                 location=q.passage_location or f"{q.chapter_title}",
             )
@@ -196,7 +197,14 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
 
 
 def build_workspace_router(engine, require_user) -> APIRouter:
-    router = APIRouter(prefix="/api/workspace", tags=["workspace"])
+    def active_project(request: Request, user=Depends(require_user)):
+        pid = request.path_params.get("pid")
+        lifecycle = request.method in {"PATCH", "DELETE"} and set(request.path_params) == {"pid"}
+        if pid and not lifecycle:
+            with engine.connect() as c:
+                _get_owned_project(c, user["id"], pid)
+
+    router = APIRouter(prefix="/api/workspace", tags=["workspace"], dependencies=[Depends(active_project)])
 
     def _get_owned_project(conn, user_id: str, pid: str):
         row = conn.execute(
@@ -204,7 +212,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 sa.and_(user_projects.c.id == pid, user_projects.c.user_id == user_id)
             )
         ).first()
-        if row is None:
+        if row is None or row.archived:
             raise HTTPException(404, "个人项目不存在")
         return row
 
@@ -389,11 +397,11 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         }
 
     @router.get("/projects")
-    def list_projects(user: dict = Depends(require_user)):
+    def list_projects(archived: bool = False, user: dict = Depends(require_user)):
         with engine.connect() as conn:
             proj_rows = conn.execute(
                 sa.select(user_projects)
-                .where(user_projects.c.user_id == user["id"])
+                .where(user_projects.c.user_id == user["id"], user_projects.c.archived == archived)
                 .order_by(user_projects.c.created_at.desc(), user_projects.c.id.asc())
             ).fetchall()
             if not proj_rows:
@@ -527,10 +535,17 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         }
 
     @router.delete("/projects/{pid}")
-    def delete_project(pid: str, user: dict = Depends(require_user)):
+    def delete_project(pid: str, body: dict | None = None, user: dict = Depends(require_user)):
         blobs_to_delete: list[str] = []
         with engine.begin() as conn:
-            _get_owned_project(conn, user["id"], pid)
+            project = learning.sql(conn, "SELECT * FROM user_projects WHERE id=:p AND user_id=:u FOR UPDATE",
+                                   p=pid, u=user["id"]).first()
+            if project is None:
+                raise HTTPException(404, "个人项目不存在")
+            learning.require(body and body.get("confirmTitle") == project.title,
+                             "请输入完整项目名称确认删除")
+            learning.sql(conn, "DELETE FROM attempts WHERE pid=:p AND uid=:u", p=pid, u=user["id"])
+            learning.sql(conn, "DELETE FROM study_sessions WHERE pid=:p AND uid=:u", p=pid, u=user["id"])
             blobs_to_delete = [
                 r[0]
                 for r in conn.execute(
@@ -1086,7 +1101,11 @@ def build_workspace_router(engine, require_user) -> APIRouter:
 
     @router.get("/llm/status")
     def model_status(user: dict = Depends(require_user)):
-        return llm.settings().status()
+        with engine.connect() as c:
+            try:
+                return profiles.selected(c, user["id"], "generate").status()
+            except HTTPException as exc:
+                return dict(configured=False, model="", host="", reason=exc.detail)
 
     def _snapshot(row):
         return (row.source_hash, content_hash(row.content), row.has_conflict, row.conflict_note)
@@ -1101,7 +1120,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             if len(passage.content) > 6000:
                 raise HTTPException(400, "原文超过 6000 字，请拆分后再生成")
             snapshot = _snapshot(passage)
-        cfg = llm.settings()
+            cfg = profiles.selected(conn, uid, "generate")
         if cfg.reason:
             raise HTTPException(503, cfg.reason)
         if body.confirmedHost != cfg.host:
@@ -1362,4 +1381,6 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         return _serialize_question(updated, passage, audits, cross=cross)
 
     learning.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
+    bank.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
+    profiles.install(router, engine, require_user)
     return router

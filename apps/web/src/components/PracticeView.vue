@@ -483,7 +483,9 @@ onBeforeUnmount(() => {
   setSubmitting(false)
 })
 
+let questionStarted = performance.now()
 watch(currentQuestionId, () => {
+  questionStarted = performance.now()
   const rec = currentRecord.value
   resetDraftInputs()
   if (rec) {
@@ -529,6 +531,7 @@ async function sendAnswer(
       requestProjectId,
       requestQuestionId,
       rawAnswer,
+      Math.min(86400, Math.floor((performance.now() - questionStarted) / 1000)),
     )
     if (
       isUnmounted ||
