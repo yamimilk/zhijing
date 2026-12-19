@@ -54,7 +54,7 @@ def conflicts(c, pid, sources):
     for s in sources.values():
         for quote in dict.fromkeys(sentences(s.content)):
             base = EXCEPT.split(quote)[0].strip("，, ")
-            key = MODIFIERS.sub("", re.sub(r"\d+", "#", re.sub(r"\s", "", base)))
+            key = MODIFIERS.sub("", re.sub(r"\d+(?:\.\d+)?", "#", re.sub(r"\s", "", base)))
             if len(key) < 2 or not base:
                 continue
             variants = groups[key]

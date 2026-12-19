@@ -133,7 +133,8 @@ def test_negation_and_exception():
     from unittest.mock import Mock
     c = Mock()
     c.execute.return_value.scalar.return_value = []
-    for a, b in [("资料可以转发", "资料不可转发"), ("资料可以转发", "资料可以转发，但内部文件除外")]:
+    for a, b in [("资料可以转发", "资料不可转发"), ("资料可以转发", "资料可以转发，但内部文件除外"),
+                 ("期限为3.5天", "期限为4天")]:
         assert conflicts(c, "p", {i: SimpleNamespace(id=i, content=t, document_id=i, location=i)
                                  for i, t in enumerate([a, b], 1)})
 

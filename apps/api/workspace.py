@@ -1080,7 +1080,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             audits = conn.execute(
                 sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
             ).fetchall()
-            created_items.append(_serialize_question(q_row, passage, audits))
+            created_items.append(_serialize_question(q_row, passage, audits,
+                                                      cross=sid in learning.excluded_ids(conn, pid)))
         return created_items
 
     @router.get("/llm/status")
@@ -1180,7 +1181,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             audits = conn.execute(
                 sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
             ).fetchall()
-        return _serialize_question(q_row, passage, audits)
+            cross = passage.id in learning.excluded_ids(conn, pid)
+        return _serialize_question(q_row, passage, audits, cross=cross)
 
     @router.patch("/projects/{pid}/questions/{qid}")
     def revise_question(
@@ -1269,7 +1271,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 .where(review_audit_logs.c.question_id == qid)
                 .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
             ).fetchall()
-        return _serialize_question(updated, passage, audits)
+            cross = passage.id in learning.excluded_ids(conn, pid)
+        return _serialize_question(updated, passage, audits, cross=cross)
 
     @router.post("/projects/{pid}/questions/{qid}/transition")
     def transition_question(
@@ -1355,7 +1358,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 .where(review_audit_logs.c.question_id == qid)
                 .order_by(review_audit_logs.c.created_at.asc(), review_audit_logs.c.id.asc())
             ).fetchall()
-        return _serialize_question(updated, passage, audits)
+            cross = passage.id in learning.excluded_ids(conn, pid)
+        return _serialize_question(updated, passage, audits, cross=cross)
 
     learning.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
     return router
