@@ -54,6 +54,13 @@ def install(router, engine, require_user):
         try:
             with engine.begin() as c:
                 slots = read(c, uid, pid, True)
+                # Serialize with scheduling and retries, including the first job.
+                c.execute(sa.text("INSERT INTO learning_state(project_id) VALUES (:p) ON CONFLICT DO NOTHING"),
+                          dict(p=pid))
+                c.execute(sa.text("SELECT project_id FROM learning_state WHERE project_id=:p FOR UPDATE"),
+                          dict(p=pid))
+                c.execute(sa.text("""UPDATE learning_jobs SET status='cancelled', message='模型配置已变更，请重试'
+                          WHERE project_id=:p AND status IN ('queued','running')"""), dict(p=pid))
                 old = slots.pop(role, None)
                 if data is not None:
                     provider, model, key = (data.get(k) for k in ("provider", "model", "apiKey"))

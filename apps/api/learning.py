@@ -212,7 +212,8 @@ def config(kind, c, pid):
         reviewer = selected(c, uid, "review", pid)
     except HTTPException:
         return None
-    if kind == "review" and not reviewer.reason and reviewer.model != model.model:
+    if kind == "review" and not reviewer.reason and (
+            model.reason or reviewer.model.casefold() != model.model.casefold()):
         return reviewer
 
 

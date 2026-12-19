@@ -1130,6 +1130,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             raise HTTPException(409, "接收方已变更，请重新确认")
 
         with llm.generation_slot(uid):
+            with engine.connect() as conn:
+                if profiles.selected(conn, uid, "generate", pid) != cfg:
+                    raise HTTPException(409, "模型配置已变更，请重试")
             proposals = llm.suggest(cfg, passage.content)
             with engine.begin() as conn:
                 try:

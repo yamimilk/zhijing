@@ -47,7 +47,7 @@ def install(router, engine, require_user):
         g, r = data.get("generate"), data.get("review")
         if (set(data) != {"generate", "review"} or not isinstance(g, str) or not isinstance(r, str)
                 or g not in slots or r not in slots or slots[g].reason or slots[r].reason
-                or slots[g].model == slots[r].model):
+                or slots[g].model.casefold() == slots[r].model.casefold()):
             raise HTTPException(400, "请选择两个已配置且名称不同的模型")
         with engine.begin() as c:
             c.execute(sa.text("""INSERT INTO model_choices VALUES (:u,:g,:r)

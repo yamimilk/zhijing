@@ -101,3 +101,23 @@ def test_personal_isolation(make_client):
     assert r.status_code >= 400 and "error" in r.json() and SECRET_G not in r.text
     r = _put(bob, pid, "generate", "openai", "gpt-4o-mini", SECRET_R)
     assert r.status_code >= 400 and "error" in r.json() and SECRET_G not in r.text
+
+
+def test_mixed_models_and_rotation(client, monkeypatch):
+    pid = _project(client)
+    root = f"/api/workspace/projects/{pid}"
+    monkeypatch.delenv("ZHIJING_LLM_API_KEY", raising=False)
+    monkeypatch.setenv("ZHIJING_LLM_BASE_URL", "https://api.deepseek.com")
+    monkeypatch.setenv("ZHIJING_LLM_MODEL", "deepseek-chat")
+    assert _put(client, pid, "review", "deepseek", "deepseek-chat", SECRET_R).is_success
+    assert client.get(root + "/learning").json()["reviewHost"] == "api.deepseek.com"
+    monkeypatch.setenv("ZHIJING_LLM_API_KEY", SECRET_G)
+    monkeypatch.setenv("ZHIJING_LLM_MODEL", "DeepSeek-CHAT")
+    assert not client.get(root + "/learning").json()["reviewHost"]
+    assert _put(client, pid, "generate", "openai", "writer", SECRET_G).is_success
+    monkeypatch.setattr("apps.api.jobs.launch", lambda *args: None)
+    assert client.post(root + "/documents?filename=sample.txt", content=b"Study for 7 days.").is_success
+    assert client.post(root + "/learning/start", json={
+        "kind": "generate", "confirmedHost": "api.openai.com"}).is_success
+    assert client.delete(root + "/personal/generate").is_success
+    assert client.get(root + "/learning").json()["jobs"][0]["status"] == "cancelled"
