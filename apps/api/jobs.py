@@ -18,6 +18,9 @@ WAITING = json.dumps(dict(passed=False, reason="需要独立模型复核"))
 
 
 def schedule(c, pid, sources, action, data):
+    sql(c, """UPDATE learning_jobs SET status='failed',failed=jsonb_array_length(remaining),
+        message='任务中断，请确认后重试' WHERE project_id=:p AND status IN ('queued','running')
+        AND touched < now()-interval '10 minutes'""", p=pid)
     if action != "start":
         job = sql(c, "SELECT * FROM learning_jobs WHERE id=:i AND project_id=:p FOR UPDATE",
                   p=pid, i=field(data, "id")).first()

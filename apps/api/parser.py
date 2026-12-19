@@ -3,6 +3,7 @@ import io
 import os
 from pathlib import Path
 import re
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
@@ -649,15 +650,19 @@ def _read_pdf_content_stream(
     return raw_stream, ""
 
 
+_pdf_workers = threading.BoundedSemaphore(2)
+
+
 def _parse_standard_pdf(filename, data):
     import json
     import subprocess
     import sys
 
     try:
-        output = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("pdf_worker.py"))],
-                                input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                timeout=180, check=True)
+        with _pdf_workers:
+            output = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name("pdf_worker.py"))],
+                                    input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=180, check=True)
         pages = json.loads(output.stdout)
     except (ValueError, OSError, subprocess.SubprocessError):
         return _finalize_passages([], truncated=False, risk_error="PDF 解析失败或超出资源限制，请拆分核查")

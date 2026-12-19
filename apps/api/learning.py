@@ -50,10 +50,10 @@ def conflicts(c, pid, sources):
     groups = defaultdict(dict)
     found = {}
     for s in sources.values():
-        for quote in sentences(s.content):
+        for quote in dict.fromkeys(sentences(s.content)):
             base = EXCEPT.split(quote)[0].strip("，, ")
             key = MODIFIERS.sub("", re.sub(r"\d+", "#", re.sub(r"\s", "", base)))
-            if len(key) < 3:
+            if len(key) < 2 or not base:
                 continue
             variants = groups[key]
             for other, text in variants.values():
@@ -135,6 +135,14 @@ def manage(c, pid, sources, action, data):
         sql(c, """INSERT INTO chapters VALUES (:i,:p,:t,:parent,:pos)
             ON CONFLICT(id) DO UPDATE SET title=:t,parent_id=:parent,position=:pos""",
             i=key or uuid4().hex, p=pid, t=field(data, "title"), parent=parent, pos=pos)
+        if "order" in data:
+            order = data["order"]
+            siblings = {x["id"] for x in tree.values() if x["parentId"] == parent}
+            require(key in siblings and isinstance(order, list)
+                    and all(isinstance(i, str) for i in order)
+                    and len(order) == len(siblings) and set(order) == siblings, "章节列表已变更，请刷新")
+            c.execute(sa.text("UPDATE chapters SET position=:pos WHERE id=:id"),
+                      [dict(id=i, pos=index) for index, i in enumerate(order)])
     elif action == "remove-chapter":
         require(key in tree and not any(ch["parentId"] == key for ch in tree.values())
                 and not sql(c, "SELECT 1 FROM knowledge_points WHERE chapter_id=:k", k=key).first(),
@@ -203,7 +211,9 @@ def panel(c, pid, sources):
     scanned = sql(c, "SELECT scanned FROM learning_state WHERE project_id=:p", p=pid).scalar() or []
     coverage = dict(total=len(points), covered=sum(x["covered"] for x in points),
                     scanned=len(set(scanned).intersection(sources)), passages=len(sources))
-    jobs = [dict(r._mapping) for r in sql(c, """SELECT id,kind,status,total,
+    jobs = [dict(r._mapping) for r in sql(c, """SELECT id,kind,
+        CASE WHEN status IN ('queued','running') AND touched < now()-interval '10 minutes'
+        THEN 'failed' ELSE status END AS status,total,
         total-jsonb_array_length(remaining) AS done,failed,created,message
         FROM learning_jobs WHERE project_id=:p ORDER BY created DESC""", p=pid)]
     return dict(chapters=list(chapters(c, pid).values()), points=points, conflicts=list(pairs.values()),
