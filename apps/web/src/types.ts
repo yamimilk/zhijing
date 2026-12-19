@@ -176,6 +176,25 @@ export interface UploadDocumentResponse {
   suspendedCount?: number
 }
 
+export type ExamDocType = 'material' | 'exam' | 'exam_with_answers' | 'bank'
+
+export interface ExamAnalysisItem {
+  title: string
+  question: string
+  answer: string
+}
+
+export interface ExamAnalysisResponse {
+  version: number
+  imported: boolean
+  type: ExamDocType
+  items: ExamAnalysisItem[]
+}
+
+export interface ExamImportResponse {
+  count: number
+}
+
 export interface ExtractCandidatesResponse {
   created: ReviewQuestionItem[]
   skipped: number

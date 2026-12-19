@@ -68,6 +68,14 @@ def install(router, engine, require_user, store):
         result = analyze(text)
         if len(result["items"]) > 500:
             raise HTTPException(413, "请分批上传，每份最多 500 题")
+        # A cleaned preview must not promise an answer that cannot be
+        # highlighted as one contiguous span in the original passages.
+        original = "\n".join(p.content for p in raw)
+        for item in result["items"]:
+            if item["answer"] not in original:
+                item["answer"] = ""
+        if result["items"] and not any(x["answer"] for x in result["items"]):
+            result["type"] = "exam"
         if not write:
             return dict(result, version=doc.version, imported=len(raw) != len(rows))
         items = [x for x in result["items"] if x["answer"].strip()]
@@ -75,7 +83,6 @@ def install(router, engine, require_user, store):
             raise HTTPException(400, "需有 1 至 500 道可定位答案的题目")
         if any(p.has_conflict and p.conflict_note != doc.parse_error for p in raw):
             raise HTTPException(409, "请先处理原文冲突")
-        original = "\n".join(p.content for p in raw)
         risk = any(p.has_conflict for p in raw)
         for index, item in enumerate(items, 1):
             answer = item["answer"]

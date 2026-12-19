@@ -5,6 +5,7 @@ import {
   ArrowRight,
   CheckCircle2,
   FilePlus2,
+  FileText,
   FileUp,
   FolderPlus,
   History,
@@ -49,6 +50,7 @@ import type {
 import LearningPanel, { type QuestionKind } from './LearningPanel.vue'
 import PersonalModels from './PersonalModels.vue'
 import ManagePanel from './ManagePanel.vue'
+import ExamImportPanel from './ExamImportPanel.vue'
 
 const props = defineProps<{
   userId: string
@@ -89,6 +91,8 @@ const manualReason = ref<string>('')
 const uploadInputRef = ref<HTMLInputElement | null>(null)
 const replaceInputRef = ref<HTMLInputElement | null>(null)
 const replacingDocId = ref<string | null>(null)
+const examInspectDoc = ref<SourceDocumentItem | null>(null)
+const examInspectSeq = ref<number>(0)
 
 // Review filter & per-question notes / audit expansion
 const statusFilter = ref<'all' | ReviewQuestionStatus>('all')
@@ -329,6 +333,7 @@ function resetProjectScopedForms(): void {
   noteByQuestion.value = {}
   expandedAudit.value = {}
   replacingDocId.value = null
+  examInspectDoc.value = null
   lastLlmResult.value = null
   learningBlockByQuestion.value = {}
   formattingQuestionId.value = null
@@ -473,6 +478,28 @@ function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(2)} MB`
 }
 
+function openExamInspect(doc: SourceDocumentItem): void {
+  examInspectDoc.value = doc
+  examInspectSeq.value += 1
+}
+
+async function handleExamImported(payload: {
+  documentId: string
+  filename: string
+  count: number
+}): Promise<void> {
+  const pid = detail.value?.project.id
+  studioError.value = null
+  studioNotice.value =
+    payload.count > 0
+      ? `已从「${payload.filename}」导入 ${payload.count} 道题目，请检查审核状态`
+      : `「${payload.filename}」本次未新增待审核题目`
+  if (pid && formOwnerProjectId === pid) {
+    await loadDetail(pid)
+    emit('projects-changed')
+  }
+}
+
 async function handleDocumentFileSelected(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement | null
   const file = input?.files?.[0]
@@ -493,6 +520,9 @@ async function handleDocumentFileSelected(event: Event): Promise<void> {
     }
     if (formOwnerProjectId === pid) {
       await loadDetail(pid)
+      if (res.document.parseStatus !== 'failed') {
+        openExamInspect(res.document)
+      }
     }
   } catch (err: unknown) {
     handleError(err, '资料上传解析失败')
@@ -528,6 +558,11 @@ async function handleReplaceFileSelected(event: Event): Promise<void> {
     if (formOwnerProjectId === pid) {
       lastLlmResult.value = null
       await loadDetail(pid)
+      if (res.document.parseStatus !== 'failed') {
+        openExamInspect(res.document)
+      } else if (examInspectDoc.value?.id === docId) {
+        examInspectDoc.value = null
+      }
     }
     emit('projects-changed')
   } catch (err: unknown) {
@@ -547,6 +582,9 @@ async function handleDeleteDocument(doc: SourceDocumentItem): Promise<void> {
     const res = await deleteWorkspaceDocument(pid, doc.id)
     studioNotice.value = `已删除原件「${doc.filename}」并撤销 ${res.removedQuestions} 道依赖题目`
     if (formOwnerProjectId === pid) {
+      if (examInspectDoc.value?.id === doc.id) {
+        examInspectDoc.value = null
+      }
       lastLlmResult.value = null
       await loadDetail(pid)
     }
@@ -1210,6 +1248,16 @@ onBeforeUnmount(() => {
             </div>
             <div class="studio-action-bar">
               <button
+                v-if="doc.parseStatus !== 'failed'"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="busy"
+                @click="openExamInspect(doc)"
+              >
+                <FileText :size="14" />
+                <span>识别与导入</span>
+              </button>
+              <button
                 type="button"
                 class="btn btn-secondary btn-sm"
                 :disabled="busy"
@@ -1222,6 +1270,15 @@ onBeforeUnmount(() => {
           </article>
         </div>
       </section>
+
+      <ExamImportPanel
+        :project-id="detail.project.id"
+        :document="examInspectDoc"
+        :trigger-seq="examInspectSeq"
+        @close="examInspectDoc = null"
+        @imported="void handleExamImported($event)"
+        @unauthorized="handleLearningUnauthorized"
+      />
 
       <!-- Add read-only source passage -->
       <PersonalModels :key="detail.project.id" :pid="detail.project.id" @changed="refreshModelChoices" />

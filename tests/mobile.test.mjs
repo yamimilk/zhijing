@@ -261,5 +261,14 @@ test('移动版联调', async t => {
   await page.locator('.pm-form button[type=submit]').click();
   await page.getByText('生成模型已保存').waitFor();
   await fits();
+  await page.getByLabel('上传学习资料文件').setInputFiles({
+    name: 'exam.txt', mimeType: 'text/plain',
+    buffer: Buffer.from('试题一（10分）\n植物实验背景。\n【问题1】（10分）\n请写出光合作用的主要场所。\n【参考答案】\n【问题1】（10分）\n叶绿体。'),
+  });
+  await page.getByText('含答案试卷', {exact:true}).waitFor();
+  await fits();
+  await page.getByRole('button', {name:/确认导入/}).click();
+  await page.getByText(/已确认导入 1 道题目/).waitFor();
+  await fits();
   assert.deepEqual(errors, []);
 });

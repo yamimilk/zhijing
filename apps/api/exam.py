@@ -80,6 +80,11 @@ _INLINE_TAIL_ANS_RE = re.compile(
     r"(?P<prefix>\s+)(?P<marker>(?:[【\[]\s*(?:参考|标准|正确)?答案\s*[】\]]|(?:参考|标准|正确)?答案\s*[:：]))\s*(?P<ans>.+?)\s*$"
 )
 
+# Inline analysis embedded after an inline answer on the same line: 答案：B  解析：...
+_INLINE_TAIL_ANALYSIS_RE = re.compile(
+    r"\s+(?:[【\[]\s*(?:试题|参考|答案|考点)?解析\s*[】\]]|(?:试题|参考|答案|考点)?解析\s*[:：])"
+)
+
 # Explanation / analysis section headers (terminate preceding answer)
 _ANALYSIS_HEADER_RE = re.compile(
     r"^(?P<open>[【\[])?\s*(?P<label>(?:试题|参考|答案|考点)?解析|试题分析|解题思路|思路点拨|考点分析|点评)\s*(?P<close>[】\]])?"
@@ -1025,6 +1030,8 @@ def _parse_numbered_block(
             _, rest_text, rest_offset = ans_m
             if not rest_text:
                 nxt = _next_meaningful_line(sub_lines, local_i + 1)
+                nxt_nq = _match_numbered_q(nxt) if nxt is not None else None
+                known_q_nums = {it.num for it in items_raw}
                 if nxt is not None and (
                     _RANGE_ANS_RE.match(nxt.raw) is not None
                     or len(_COMPACT_ANS_ITEM_RE.findall(nxt.raw)) >= 2
@@ -1032,8 +1039,8 @@ def _parse_numbered_block(
                     or (
                         len(items_raw) >= 2
                         and not has_inline_answers
-                        and _match_numbered_q(nxt) is not None
-                        and _match_numbered_q(nxt)[0] == items_raw[0].num
+                        and nxt_nq is not None
+                        and nxt_nq[0] in known_q_nums
                         and not any(it.has_inline_answer for it in items_raw)
                     )
                 ):
@@ -1048,8 +1055,11 @@ def _parse_numbered_block(
                 ans_sublist_num = None
                 state = "INLINE_ANS"
                 if rest_text and rest_offset >= 0:
+                    ana_inline = _INLINE_TAIL_ANALYSIS_RE.search(text[rest_offset : ln.end])
                     cur_item.answer_start = rest_offset
-                    cur_item.answer_end = ln.end
+                    cur_item.answer_end = rest_offset + ana_inline.start() if ana_inline else ln.end
+                    if ana_inline:
+                        state = "ANALYSIS"
                 continue
 
         if _match_analysis_header(ln) and cur_item is not None:
