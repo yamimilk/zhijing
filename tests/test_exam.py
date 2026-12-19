@@ -241,7 +241,7 @@ def test_numbered_questions_without_answers_are_exam():
     assert all(item["answer"] == "" for item in items)
 
 
-def test_exam_import_roundtrip(make_client):
+def test_exam_import_roundtrip(make_client, monkeypatch):
     client = make_client("paper_owner")
     other = make_client("paper_other")
     base = "/api/workspace/projects"
@@ -258,3 +258,27 @@ def test_exam_import_roundtrip(make_client):
     assert client.post(url + "?version=1").status_code == 409
     assert client.get(url).json()["imported"]
     assert client.get(root).json()["project"]["counts"]["pending_review"] == 2
+
+    import time
+    for role, model in (("LLM", "writer"), ("REVIEW", "checker")):
+        monkeypatch.setenv(f"ZHIJING_{role}_MODEL", model)
+        monkeypatch.setenv(f"ZHIJING_{role}_BASE_URL", "http://localhost:12345")
+    monkeypatch.setattr("apps.api.llm.complete", lambda *_: dict(passed=True, reason="合成审核"))
+    q = client.get(root).json()["questions"][0]
+    key = q["id"]
+    transition = root + f"/questions/{key}/transition"
+    assert client.post(transition, json={"action": "approve"}).status_code == 400
+    panel = root + "/learning"
+    assert client.post(panel + "/start", json={
+        "kind": "review", "confirmedHost": "localhost:12345"}).is_success
+    for _ in range(100):
+        state = client.get(panel).json()["jobs"][0]["status"]
+        if state not in ("queued", "running"):
+            break
+        time.sleep(.03)
+    assert state == "completed"
+    assert client.post(transition, json={"action": "approve"}).is_success
+    practice = f"/api/projects/{pid}"
+    assert client.get(practice).json()["questions"][0]["kind"] == "short"
+    result = client.post(practice + f"/questions/{key}/answer", json={"answer": q["answer"]})
+    assert result.json()["correct"]

@@ -265,10 +265,12 @@ test('移动版联调', async t => {
     name: 'exam.txt', mimeType: 'text/plain',
     buffer: Buffer.from('试题一（10分）\n植物实验背景。\n【问题1】（10分）\n请写出光合作用的主要场所。\n【参考答案】\n【问题1】（10分）\n叶绿体。'),
   });
-  await page.getByText('含答案试卷', {exact:true}).waitFor();
+  await page.getByText('分类：含答案试卷', {exact:true}).waitFor();
   await fits();
+  const imported = page.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/exam?version=1'));
   await page.getByRole('button', {name:/确认导入/}).click();
-  await page.getByText(/已确认导入 1 道题目/).waitFor();
+  assert.deepEqual(await (await imported).json(), {count:1});
+  await page.getByText(/已从「exam.txt」导入|已确认导入 1 道题目|该版本已经导入/).first().waitFor();
   await fits();
   assert.deepEqual(errors, []);
 });
