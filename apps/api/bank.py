@@ -1,7 +1,7 @@
 """Bulk operations use project-owned immutable passages, never imported answer keys."""
 from fastapi import Depends, HTTPException
 
-from .learning import field, require, sql
+from .learning import field, require, sql, excluded_ids
 from .formats import presentation
 from .review import verify_cloze_evidence, new_audit_id
 
@@ -70,6 +70,10 @@ def install(router, engine, require_user, owner, lock, spans, store):
                         errors.append(dict(row=n, error=exc.detail))
                 return dict(count=len(items)-len(errors), errors=errors)
             ids = data.get("ids")
+            if action == "export" and ids is None:
+                ids = sql(c, """SELECT id FROM review_questions WHERE project_id=:p
+                          AND user_id=:u ORDER BY id LIMIT 501""", p=pid, u=uid).scalars().all()
+                require(len(ids) <= 500, "请分批选择，每次最多导出 500 题")
             require(isinstance(ids, list) and 0 < len(ids) <= 500 and all(
                 isinstance(i, str) and 0 < len(i) <= 40 and "\0" not in i for i in ids)
                 and len(set(ids)) == len(ids), "请选择 1 至 500 道不同题目")
@@ -86,7 +90,14 @@ def install(router, engine, require_user, owner, lock, spans, store):
                        AND question_stable_id=ANY(:ids)""", u=uid, p=pid, ids=ids)
                 return dict(count=len(ids))
             require(action == "move" or (action == "edit" and len(ids) == 1))
+            excluded = excluded_ids(c, pid)
+            current = set(sql(c, """SELECT s.id FROM source_passages s
+                LEFT JOIN source_documents d ON d.id=s.document_id
+                WHERE s.project_id=:p AND NOT s.has_conflict
+                AND (s.document_id IS NULL OR s.version=d.version)""", p=pid).scalars())
             for q in questions:
+                require(q.status in ("pending_review", "approved") and q.passage_id in current
+                        and q.passage_id not in excluded, "只能变更当前有效且无冲突的待审或已发布题")
                 chapter = field(data, "chapterTitle") if action == "move" or "chapterTitle" in data else q.chapter_title
                 title = field(data, "keypointTitle") if action == "edit" else q.keypoint_title
                 reason = optional_text(data, "reason") if action == "edit" else q.reason

@@ -205,10 +205,13 @@ def manage(c, pid, sources, action, data):
 def config(kind, c, pid):
     from .profiles import selected
     uid = sql(c, "SELECT user_id FROM user_projects WHERE id=:p", p=pid).scalar()
-    model = selected(c, uid, "generate")
-    if kind == "generate":
-        return model if not model.reason else None
-    reviewer = selected(c, uid, "review")
+    try:
+        model = selected(c, uid, "generate")
+        if kind == "generate":
+            return model if not model.reason else None
+        reviewer = selected(c, uid, "review")
+    except HTTPException:
+        return None
     if kind == "review" and not reviewer.reason and reviewer.model != model.model:
         return reviewer
 

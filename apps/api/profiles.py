@@ -54,7 +54,8 @@ def install(router, engine, require_user):
     def probe(data: dict, user=Depends(require_user)):
         key = data.get("id")
         cfg = profiles().get(key) if isinstance(key, str) else None
-        if not cfg or cfg.reason or set(data) != {"id"}:
+        if (not cfg or cfg.reason or set(data) != {"id", "confirmedHost"}
+                or data.get("confirmedHost") != cfg.host):
             raise HTTPException(400, "服务未配置")
         with llm.generation_slot(user["id"]):
             llm.suggest(cfg, "合成连通性测试。请返回空的 candidates 数组。")

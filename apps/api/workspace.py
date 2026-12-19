@@ -199,7 +199,8 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
 def build_workspace_router(engine, require_user) -> APIRouter:
     def active_project(request: Request, user=Depends(require_user)):
         pid = request.path_params.get("pid")
-        if pid and request.method != "PATCH":
+        lifecycle = request.method in {"PATCH", "DELETE"} and set(request.path_params) == {"pid"}
+        if pid and not lifecycle:
             with engine.connect() as c:
                 _get_owned_project(c, user["id"], pid)
 
@@ -539,7 +540,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         with engine.begin() as conn:
             project = learning.sql(conn, "SELECT * FROM user_projects WHERE id=:p AND user_id=:u FOR UPDATE",
                                    p=pid, u=user["id"]).first()
-            learning.require(project and body and body.get("confirmTitle") == project.title,
+            if project is None:
+                raise HTTPException(404, "个人项目不存在")
+            learning.require(body and body.get("confirmTitle") == project.title,
                              "请输入完整项目名称确认删除")
             learning.sql(conn, "DELETE FROM attempts WHERE pid=:p AND uid=:u", p=pid, u=user["id"])
             learning.sql(conn, "DELETE FROM study_sessions WHERE pid=:p AND uid=:u", p=pid, u=user["id"])
@@ -1099,7 +1102,10 @@ def build_workspace_router(engine, require_user) -> APIRouter:
     @router.get("/llm/status")
     def model_status(user: dict = Depends(require_user)):
         with engine.connect() as c:
-            return profiles.selected(c, user["id"], "generate").status()
+            try:
+                return profiles.selected(c, user["id"], "generate").status()
+            except HTTPException as exc:
+                return dict(configured=False, model="", host="", reason=exc.detail)
 
     def _snapshot(row):
         return (row.source_hash, content_hash(row.content), row.has_conflict, row.conflict_note)

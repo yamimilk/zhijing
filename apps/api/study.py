@@ -15,7 +15,7 @@ from .learning import require, sql
 class Plan(BaseModel):
     mode: StrictStr
     count: StrictInt = Field(ge=1, le=100)
-    minutes: StrictInt = Field(default=30, ge=1, le=180)
+    minutes: StrictInt = Field(ge=1, le=180)
     chapterIds: list[StrictStr] = Field(default_factory=list, max_length=500)
     kinds: list[StrictStr] = Field(default_factory=list, max_length=6)
 
