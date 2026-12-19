@@ -1,3 +1,5 @@
+from contextlib import nullcontext
+from . import study
 import sqlalchemy as sa
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -27,7 +29,8 @@ from .workspace import build_workspace_router, load_user_practice_projects
 
 
 class Answer(BaseModel):
-    answer: StrictStr = Field(max_length=8192)
+    answer: StrictStr = Field(max_length=8192, pattern=r"^[^\x00]*$")
+    durationSeconds: int = Field(default=0, strict=True, ge=0, le=86400)
 
 
 class Star(BaseModel):
@@ -144,7 +147,7 @@ def create_app(engine, catalog=None):
             raise HTTPException(401, "登录状态已过期，请重新登录")
         return _user_payload(row)
 
-    def write(user_id: str, p: dict, q: dict, *, set_answer: bool = False, correct=None, star=None):
+    def write(user_id: str, p: dict, q: dict, *, set_answer: bool = False, correct=None, star=None, conn=None):
         now = now_utc()
         values = dict(
             user_id=user_id,
@@ -162,7 +165,7 @@ def create_app(engine, catalog=None):
             values["star"] = star
             updates["star"] = star
         stmt = insert(user_progress).values(**values)
-        with engine.begin() as conn:
+        with (engine.begin() if conn is None else nullcontext(conn)) as conn:
             conn.execute(
                 stmt.on_conflict_do_update(
                     index_elements=["user_id", "project_stable_id", "question_stable_id"],
@@ -194,6 +197,8 @@ def create_app(engine, catalog=None):
                 wrong=same_version and record.correct is False,
                 star=record is not None and record.star,
             )
+
+    study.install(app, engine, require_user, resolve_project, rows, write)
 
     @app.post("/api/auth/register", status_code=201)
     def register(body: RegisterRequest, request: Request, response: Response):
@@ -299,7 +304,9 @@ def create_app(engine, catalog=None):
         p, q = resolve_question(user["id"], pid, qid)
         correct = grade(q, body.answer)
         if q.get("kind") != "card" or body.answer != "__flip__":
-            write(user["id"], p, q, set_answer=True, correct=correct)
+            with engine.begin() as conn:
+                write(user["id"], p, q, set_answer=True, correct=correct, conn=conn)
+                study.record(conn, user["id"], pid, q, body.answer, correct, body.durationSeconds, "practice")
         return dict(
             correct=correct,
             answer=q["answer"],

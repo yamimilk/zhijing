@@ -49,6 +49,7 @@ legacy_claims = sa.Table(
 )
 user_projects = sa.Table(
     "user_projects", metadata,
+    sa.Column("archived", sa.Boolean, nullable=False, server_default="false"),
     sa.Column("id", sa.String(40), primary_key=True),
     sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     sa.Column("title", sa.String(120), nullable=False),

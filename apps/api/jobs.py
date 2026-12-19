@@ -33,7 +33,7 @@ def schedule(c, pid, sources, action, data):
         kind = job.kind
     else:
         kind = field(data, "kind")
-    cfg = config(kind)
+    cfg = config(kind, c, pid)
     require(cfg and field(data, "confirmedHost", 300) == cfg.host, "请配置独立模型并确认外发主机")
     require(not sql(c, """SELECT id FROM learning_jobs WHERE project_id=:p
                 AND status IN ('queued','running')""", p=pid).first(), "已有进行中的任务")
