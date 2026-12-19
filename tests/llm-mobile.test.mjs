@@ -43,7 +43,7 @@ test('AI 外发确认及拒绝提示', async t => {
     if (accept) await dialog.accept();
     else await dialog.dismiss();
   });
-  await page.route('**/llm/status', route => route.fulfill({ json: {
+  await page.route('**/llm/status*', route => route.fulfill({ json: {
     model: 'test', host, configured, reason: configured ? null : '模拟未配置'
   }}));
   let release;

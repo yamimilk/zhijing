@@ -34,6 +34,7 @@ import PracticeView from './components/PracticeView.vue'
 import ReviewStudioView from './components/ReviewStudioView.vue'
 import ExamPanel from './components/ExamPanel.vue'
 import TrendPanel from './components/TrendPanel.vue'
+import ProjectHome from './components/ProjectHome.vue'
 import SpacedPanel from './components/SpacedPanel.vue'
 import type {
   AuthSessionResponse,
@@ -65,6 +66,14 @@ const loadingDetail = ref<boolean>(false)
 const detailError = ref<string | null>(null)
 
 const projectMenuOpen = ref<boolean>(false)
+const studioTarget = ref('')
+function openPersonalProject(pid: string) {
+  selectedProjectId.value = pid
+  studioTarget.value = pid
+  activeTab.value = 'studio'
+  void refreshProjectsSilently()
+}
+
 const activeTab = ref<NavTab>('practice')
 const activeSession = ref<PracticeSession | null>(null)
 
@@ -430,6 +439,7 @@ function toggleProjectMenu(): void {
 function selectProject(projectId: string): void {
   if (isMutationPending.value) return
   projectMenuOpen.value = false
+  if (activeTab.value === 'studio') studioTarget.value = projectId
   if (projectId === selectedProjectId.value && projectDetail.value && !detailError.value) {
     return
   }
@@ -663,6 +673,7 @@ function retryPendingStar(): void {
 
 function switchTab(tab: NavTab): void {
   activeSession.value = null
+  studioTarget.value = projectDetail.value?.isDemo === false ? projectDetail.value.id : ''
   activeTab.value = tab
 }
 
@@ -1004,6 +1015,7 @@ onMounted(() => {
 
       <!-- Tab 1: 练习 (首页) -->
       <template v-else-if="activeTab === 'practice'">
+        <ProjectHome :projects="projects" @open="openPersonalProject" />
         <!-- Green mountain hero banner -->
         <section class="hero-banner" aria-label="练习概览">
           <img
@@ -1394,6 +1406,7 @@ onMounted(() => {
 
       <!-- Tab 4: 审核工作台 -->
       <ReviewStudioView
+        :preferred-id="studioTarget"
         :user-id="currentUser.id"
         v-else-if="activeTab === 'studio'"
         :key="`studio-${currentUser.id}`"

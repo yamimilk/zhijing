@@ -1,4 +1,29 @@
 SECRET_G = "sk-synthetic-generate-0001"
+
+
+def test_material_routes_to_project_model(client, monkeypatch):
+    pid = _project(client)
+    root = f"/api/workspace/projects/{pid}"
+    assert _put(client, pid, "generate", "deepseek", "writer", SECRET_G).is_success
+    assert _put(client, pid, "review", "gemini", "checker", SECRET_G).is_success
+    panel = client.get(root + "/learning").json()
+    assert panel["reviewHost"] == "generativelanguage.googleapis.com"
+    text = "申请必须在7日内提交。"
+    doc = client.post(root + "/documents?filename=sample.txt", content=text.encode()).json()
+    url = root + "/passages/" + doc["passages"][0]["id"] + "/generate"
+    sent = []
+    def fake(cfg, source):
+        sent.append((cfg.model, cfg.key == SECRET_G, source))
+        return [dict(answer="7日", contextBefore="在", keypointTitle="期限", reason="数字")]
+    monkeypatch.setattr("apps.api.llm.suggest", fake)
+    assert client.post(url, json={"confirmedHost":"invalid"}).status_code == 409
+    result = client.post(url, json={"confirmedHost":panel["modelHost"]}).json()
+    assert sent == [("writer", True, text)]
+    assert result["created"][0]["answer"] == "7日"
+    assert not result["created"][0]["publishable"]
+
+
+
 SECRET_R = "sk-synthetic-review-0002"
 
 

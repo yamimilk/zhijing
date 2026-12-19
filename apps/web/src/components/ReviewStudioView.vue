@@ -47,10 +47,12 @@ import type {
   WorkspaceProjectSummary,
 } from '../types'
 import LearningPanel, { type QuestionKind } from './LearningPanel.vue'
+import PersonalModels from './PersonalModels.vue'
 import ManagePanel from './ManagePanel.vue'
 
 const props = defineProps<{
   userId: string
+  preferredId?: string
 }>()
 
 const emit = defineEmits<{
@@ -339,7 +341,7 @@ async function loadLlmStatus(): Promise<LlmStatusResponse | null> {
   loadingLlmStatus.value = true
   llmStatusError.value = null
   try {
-    const res = await fetchLlmStatus(llmStatusController.signal)
+    const res = await fetchLlmStatus(llmStatusController.signal, selectedProjectId.value)
     if (seq !== llmStatusSeq || isUnmounted) return null
     llmStatus.value = res
     return res
@@ -906,6 +908,9 @@ async function refreshModelChoices(): Promise<void> {
   handleLearningRefresh()
 }
 
+watch(() => props.preferredId, id => { if (id) void loadProjects(id) })
+watch(selectedProjectId, () => { void loadLlmStatus() })
+
 function handleLearningRefresh(): void {
   const pid = detail.value?.project.id
   if (!pid || formOwnerProjectId !== pid) return
@@ -965,7 +970,7 @@ watch(
 )
 
 onMounted(() => {
-  void loadProjects()
+  void loadProjects(props.preferredId)
   void loadLlmStatus()
 })
 
@@ -1125,21 +1130,10 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Learning management panel -->
-      <LearningPanel
-        :key="detail.project.id"
-        ref="learningPanelRef"
-        :project-id="detail.project.id"
-        :passages="detail.passages"
-        :questions="detail.questions"
-        @refresh="handleLearningRefresh"
-        @unauthorized="handleLearningUnauthorized"
-        @blockers-changed="handleLearningBlockers"
-      />
-
       <!-- Document library upload & parser (P3-3) -->
       <section class="card studio-card" aria-label="资料库上传与解析">
         <div class="section-header">
-          <h3 class="section-title">0. 资料库上传与解析</h3>
+          <h3 class="section-title">上传学习资料</h3>
           <span class="section-meta">TXT / MD / DOCX / PDF · ≤50MB</span>
         </div>
 
@@ -1230,6 +1224,18 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Add read-only source passage -->
+      <PersonalModels :key="detail.project.id" :pid="detail.project.id" @changed="refreshModelChoices" />
+      <LearningPanel
+        :key="detail.project.id"
+        ref="learningPanelRef"
+        :project-id="detail.project.id"
+        :passages="detail.passages"
+        :questions="detail.questions"
+        @refresh="handleLearningRefresh"
+        @unauthorized="handleLearningUnauthorized"
+        @blockers-changed="handleLearningBlockers"
+      />
+
       <section class="card studio-card" aria-label="录入原文片段">
         <div class="section-header">
           <h3 class="section-title">1. 录入只读原文片段</h3>
@@ -1260,7 +1266,7 @@ onBeforeUnmount(() => {
             class="answer-input studio-textarea"
             name="passageContent"
             rows="3"
-            placeholder="粘贴合成原文片段（支持【术语】、称为/是指定义、数量时限自动抽取，或后续手工圈选）..."
+            placeholder="粘贴学习资料原文片段（支持【术语】、称为/是指定义、数量时限自动抽取，或后续手工圈选）..."
             :disabled="busy"
           />
           <button type="submit" class="btn btn-secondary btn-block" :disabled="busy">
