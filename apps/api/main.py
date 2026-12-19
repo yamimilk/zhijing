@@ -1,5 +1,5 @@
 from contextlib import nullcontext
-from . import study
+from . import study, spaced
 import sqlalchemy as sa
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -199,6 +199,7 @@ def create_app(engine, catalog=None):
             )
 
     study.install(app, engine, require_user, resolve_project, rows, write)
+    spaced.install(app, engine, require_user, resolve_project)
 
     @app.post("/api/auth/register", status_code=201)
     def register(body: RegisterRequest, request: Request, response: Response):
