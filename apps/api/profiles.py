@@ -21,9 +21,9 @@ def choices(c, uid):
 
 
 def selected(c, uid, kind, pid=None):
-    if pid:
-        from .personal import resolve
-        override = resolve(c, uid, pid, kind)
+    from .personal import resolve
+    for scope in ([pid, None] if pid else [None]):
+        override = resolve(c, uid, scope, kind)
         if override:
             return override
     cfg = profiles().get(choices(c, uid)[kind])

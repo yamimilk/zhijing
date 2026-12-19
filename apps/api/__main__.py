@@ -138,6 +138,8 @@ def main():
             else:
                 print("Imported:", import_records(engine, HOME / "demo-v1.sqlite", user_id=user_id))
         elif action == "serve":
+            from .vault import initialize_local_key
+            initialize_local_key(HOME)
             uvicorn.run(create_app(engine), host="127.0.0.1", port=8787)
     finally:
         engine.dispose()

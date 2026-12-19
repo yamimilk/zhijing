@@ -26,6 +26,7 @@ def test_original_suite(engine, file):
             assert server.started
             env = {**os.environ, "TEST_API": f"http://127.0.0.1:{port}"}
             env.pop("DATABASE_URL", None)
+            env.pop("ZHIJING_VAULT_KEY", None)
             subprocess.run(["node", "--test", "tests/" + file], env=env, check=True, timeout=100)
         finally:
             server.should_exit = True
