@@ -2,6 +2,8 @@ import type {
   AnswerResponse,
   AuthSessionResponse,
   ExtractCandidatesResponse,
+  LlmGenerateCandidatesResponse,
+  LlmStatusResponse,
   ProjectDetail,
   ProjectSummary,
   ReviewQuestionItem,
@@ -235,6 +237,26 @@ export function extractPassageCandidates(
     `/api/workspace/projects/${encodeURIComponent(projectId)}/passages/${encodeURIComponent(passageId)}/extract`,
     {
       method: 'POST',
+    },
+  )
+}
+
+export function fetchLlmStatus(signal?: AbortSignal): Promise<LlmStatusResponse> {
+  return requestJson<LlmStatusResponse>('/api/workspace/llm/status', { signal })
+}
+
+export function generatePassageCandidates(
+  projectId: string,
+  passageId: string,
+  payload: { confirmedHost: string },
+  signal?: AbortSignal,
+): Promise<LlmGenerateCandidatesResponse> {
+  return requestJson<LlmGenerateCandidatesResponse>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/passages/${encodeURIComponent(passageId)}/generate`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
     },
   )
 }

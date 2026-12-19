@@ -174,6 +174,26 @@ export interface ExtractCandidatesResponse {
   gapReason: string | null
 }
 
+export interface LlmStatusResponse {
+  configured: boolean
+  model: string
+  host: string
+  reason: string | null
+}
+
+export interface LlmRejectedCandidate {
+  answer: string
+  reason: string
+}
+
+export interface LlmGenerateCandidatesResponse {
+  created: ReviewQuestionItem[]
+  skipped: number
+  rejected: LlmRejectedCandidate[]
+  gapReason: string | null
+  model: string
+}
+
 export type NavTab = 'practice' | 'bank' | 'review' | 'studio' | 'stats'
 
 export type ReviewFilter = 'wrong' | 'star'

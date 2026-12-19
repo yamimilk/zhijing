@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
   ArrowRight,
@@ -16,14 +16,17 @@ import {
   XCircle,
 } from '@lucide/vue'
 import {
+  ApiError,
   createReviewQuestion,
   createSourcePassage,
   createWorkspaceProject,
   deleteSourcePassage,
   deleteWorkspaceDocument,
   extractPassageCandidates,
+  fetchLlmStatus,
   fetchWorkspaceDetail,
   fetchWorkspaceProjects,
+  generatePassageCandidates,
   getErrorMessage,
   isAbortError,
   isUnauthorizedError,
@@ -33,6 +36,8 @@ import {
   uploadWorkspaceDocument,
 } from '../api'
 import type {
+  LlmRejectedCandidate,
+  LlmStatusResponse,
   ParseStatus,
   ReviewQuestionItem,
   ReviewQuestionStatus,
@@ -41,6 +46,10 @@ import type {
   WorkspaceDetail,
   WorkspaceProjectSummary,
 } from '../types'
+
+const props = defineProps<{
+  userId: string
+}>()
 
 const emit = defineEmits<{
   (e: 'unauthorized', message: string): void
@@ -82,9 +91,35 @@ const statusFilter = ref<'all' | ReviewQuestionStatus>('all')
 const noteByQuestion = ref<Record<string, string>>({})
 const expandedAudit = ref<Record<string, boolean>>({})
 
+// PR09: AI generation status & results
+interface LlmGenerateResultState {
+  passageId: string
+  chapterTitle: string
+  model: string
+  created: ReviewQuestionItem[]
+  skipped: number
+  rejected: LlmRejectedCandidate[]
+  gapReason: string | null
+}
+
+const llmStatus = ref<LlmStatusResponse | null>(null)
+const loadingLlmStatus = ref<boolean>(true)
+const llmStatusError = ref<string | null>(null)
+const generatingPassageId = ref<string | null>(null)
+const lastLlmResult = ref<LlmGenerateResultState | null>(null)
+
+const LLM_CONFIRM_STORAGE_PREFIX = 'zhijing:llm-confirmed-host:v1:'
+const confirmedHostFallback = new Map<string, string>()
+
 let loadSeq = 0
 let formOwnerProjectId = ''
 let controller: AbortController | null = null
+let llmStatusSeq = 0
+let llmStatusController: AbortController | null = null
+let aiGenSeq = 0
+let aiGenController: AbortController | null = null
+let projectSwitchSeq = 0
+let isUnmounted = false
 
 const PARSE_STATUS_LABELS: Record<ParseStatus, string> = {
   parsed: '解析成功',
@@ -105,6 +140,82 @@ const filteredQuestions = computed<ReviewQuestionItem[]>(() => {
   if (statusFilter.value === 'all') return list
   return list.filter((item) => item.status === statusFilter.value)
 })
+
+const aiGenerating = computed<boolean>(() => generatingPassageId.value !== null)
+
+const aiUnavailableReason = computed<string | null>(() => {
+  if (loadingLlmStatus.value && !llmStatus.value) {
+    return '正在检查 AI 模型状态...'
+  }
+  if (llmStatusError.value && !llmStatus.value) {
+    return llmStatusError.value
+  }
+  if (!llmStatus.value) {
+    return 'AI 模型状态未就绪'
+  }
+  if (!llmStatus.value.configured) {
+    return llmStatus.value.reason?.trim() || '服务端尚未配置 AI 模型'
+  }
+  if (!llmStatus.value.host) {
+    return '模型接收方地址缺失'
+  }
+  return null
+})
+
+function getConfirmStorageKey(userId: string): string {
+  return `${LLM_CONFIRM_STORAGE_PREFIX}${encodeURIComponent(userId)}`
+}
+
+function hasConfirmedHost(userId: string, host: string): boolean {
+  const uid = userId.trim()
+  if (!uid || !host) return false
+  const key = getConfirmStorageKey(uid)
+  try {
+    return window.localStorage.getItem(key) === host
+  } catch {
+    return confirmedHostFallback.get(key) === host
+  }
+}
+
+function markHostConfirmed(userId: string, host: string): void {
+  const uid = userId.trim()
+  if (!uid || !host) return
+  const key = getConfirmStorageKey(uid)
+  try {
+    window.localStorage.setItem(key, host)
+  } catch {
+    confirmedHostFallback.set(key, host)
+  }
+}
+
+function buildConfirmMessage(host: string, model: string, isHostChanged: boolean): string {
+  const prefix = isHostChanged ? '模型接收方已变更。' : ''
+  const modelHint = model ? `（模型：${model}）` : ''
+  return `${prefix}所选片段原文会发送到 ${host}${modelHint}，确认继续吗？`
+}
+
+function isAiButtonDisabled(passage: SourcePassageItem): boolean {
+  return (
+    busy.value ||
+    aiGenerating.value ||
+    Boolean(passage.superseded) ||
+    !llmStatus.value?.configured ||
+    !llmStatus.value?.host
+  )
+}
+
+function getAiButtonTitle(passage: SourcePassageItem): string {
+  if (passage.superseded) {
+    return '旧版原件片段已隔离，不可生成'
+  }
+  if (aiGenerating.value) {
+    return 'AI 正在生成候选，请稍候'
+  }
+  if (aiUnavailableReason.value) {
+    return aiUnavailableReason.value
+  }
+  return `使用 ${llmStatus.value?.model || 'AI 模型'} 生成挖空候选（接收方：${llmStatus.value?.host}）`
+}
 
 const selectedManualPassage = computed<SourcePassageItem | undefined>(() =>
   (detail.value?.passages ?? []).find((p) => p.id === manualPassageId.value),
@@ -166,6 +277,34 @@ function resetProjectScopedForms(): void {
   noteByQuestion.value = {}
   expandedAudit.value = {}
   replacingDocId.value = null
+  lastLlmResult.value = null
+}
+
+async function loadLlmStatus(): Promise<LlmStatusResponse | null> {
+  const seq = ++llmStatusSeq
+  llmStatusController?.abort()
+  llmStatusController = new AbortController()
+  loadingLlmStatus.value = true
+  llmStatusError.value = null
+  try {
+    const res = await fetchLlmStatus(llmStatusController.signal)
+    if (seq !== llmStatusSeq || isUnmounted) return null
+    llmStatus.value = res
+    return res
+  } catch (err: unknown) {
+    if (seq !== llmStatusSeq || isUnmounted || isAbortError(err)) return null
+    if (isUnauthorizedError(err)) {
+      emit('unauthorized', getErrorMessage(err, '登录状态已失效，请重新登录'))
+      return null
+    }
+    llmStatus.value = null
+    llmStatusError.value = getErrorMessage(err, 'AI 模型状态加载失败')
+    return null
+  } finally {
+    if (seq === llmStatusSeq && !isUnmounted) {
+      loadingLlmStatus.value = false
+    }
+  }
 }
 
 async function loadDetail(pid: string): Promise<void> {
@@ -174,7 +313,9 @@ async function loadDetail(pid: string): Promise<void> {
   controller = new AbortController()
   const switchedProject = Boolean(formOwnerProjectId && formOwnerProjectId !== pid)
   if (switchedProject) {
+    projectSwitchSeq += 1
     resetProjectScopedForms()
+    studioNotice.value = null
   }
   formOwnerProjectId = pid
   if (detail.value?.project.id !== pid) {
@@ -226,6 +367,12 @@ async function loadProjects(preferredId?: string): Promise<void> {
     if (target) {
       await loadDetail(target)
     } else {
+      if (formOwnerProjectId) {
+        projectSwitchSeq += 1
+        resetProjectScopedForms()
+        studioNotice.value = null
+      }
+      formOwnerProjectId = ''
       detail.value = null
     }
   } catch (err: unknown) {
@@ -321,6 +468,7 @@ async function handleReplaceFileSelected(event: Event): Promise<void> {
         : ''
     studioNotice.value = `已替换为 v${res.document.version}（${PARSE_STATUS_LABELS[res.document.parseStatus]}，新增 ${res.passages.length} 条片段${suspendHint}）`
     if (formOwnerProjectId === pid) {
+      lastLlmResult.value = null
       await loadDetail(pid)
     }
     emit('projects-changed')
@@ -341,6 +489,7 @@ async function handleDeleteDocument(doc: SourceDocumentItem): Promise<void> {
     const res = await deleteWorkspaceDocument(pid, doc.id)
     studioNotice.value = `已删除原件「${doc.filename}」并撤销 ${res.removedQuestions} 道依赖题目`
     if (formOwnerProjectId === pid) {
+      lastLlmResult.value = null
       await loadDetail(pid)
     }
     emit('projects-changed')
@@ -403,6 +552,181 @@ async function handleExtract(passage: SourcePassageItem): Promise<void> {
   }
 }
 
+async function handleGenerateAi(passage: SourcePassageItem): Promise<void> {
+  const pid = detail.value?.project.id
+  if (!pid || passage.superseded || busy.value || aiGenerating.value) return
+
+  const status = llmStatus.value
+  if (!status?.configured || !status.host) {
+    studioError.value = aiUnavailableReason.value ?? 'AI 模型未配置，无法生成候选'
+    return
+  }
+
+  let confirmedHost = status.host
+  const uid = props.userId
+  if (!hasConfirmedHost(uid, confirmedHost)) {
+    let accepted = false
+    try {
+      accepted = window.confirm(buildConfirmMessage(confirmedHost, status.model, false))
+    } catch (err: unknown) {
+      handleError(err, '无法打开外发确认对话框')
+      return
+    }
+    if (!accepted) {
+      return
+    }
+    markHostConfirmed(uid, confirmedHost)
+  }
+
+  const switchSeq = projectSwitchSeq
+  const reqSeq = ++aiGenSeq
+  aiGenController = new AbortController()
+  const currentController = aiGenController
+  generatingPassageId.value = passage.id
+  if (lastLlmResult.value?.passageId === passage.id) {
+    lastLlmResult.value = null
+  }
+  studioError.value = null
+  studioNotice.value = null
+
+  const isActiveContext = (): boolean =>
+    !isUnmounted &&
+    formOwnerProjectId === pid &&
+    selectedProjectId.value === pid &&
+    projectSwitchSeq === switchSeq
+
+  try {
+    let allowHostRetry = true
+    while (true) {
+      try {
+        const res = await generatePassageCandidates(
+          pid,
+          passage.id,
+          { confirmedHost },
+          currentController.signal,
+        )
+        if (!isActiveContext()) return
+
+        const created = Array.isArray(res.created) ? res.created : []
+        const rejected = Array.isArray(res.rejected) ? res.rejected : []
+        const skipped = typeof res.skipped === 'number' ? res.skipped : 0
+        const gapReason =
+          typeof res.gapReason === 'string' && res.gapReason.trim().length > 0
+            ? res.gapReason
+            : null
+        const model =
+          typeof res.model === 'string' && res.model.trim().length > 0
+            ? res.model
+            : (llmStatus.value?.model ?? '')
+
+        lastLlmResult.value = {
+          passageId: passage.id,
+          chapterTitle: passage.chapterTitle,
+          model,
+          created,
+          skipped,
+          rejected,
+          gapReason,
+        }
+
+        if (gapReason) {
+          studioNotice.value = gapReason
+        } else {
+          const rejectedHint = rejected.length > 0 ? `，拦截 ${rejected.length} 道` : ''
+          studioNotice.value = `AI 生成新增 ${created.length} 道候选（跳过重复 ${skipped} 道${rejectedHint}）`
+        }
+
+        await loadDetail(pid)
+        return
+      } catch (err: unknown) {
+        if (isAbortError(err)) return
+        if (isUnauthorizedError(err)) {
+          if (!isUnmounted) {
+            handleError(err, '登录状态已失效，请重新登录')
+          }
+          return
+        }
+        if (!isActiveContext()) return
+
+        if (err instanceof ApiError && err.status === 503) {
+          studioError.value = getErrorMessage(err, 'AI 模型未配置，无法生成候选')
+          await loadLlmStatus()
+          return
+        }
+
+        if (err instanceof ApiError && err.status === 429) {
+          studioError.value = getErrorMessage(err, '已有 AI 生成任务正在进行，请稍候再试')
+          return
+        }
+
+        if (err instanceof ApiError && err.status === 409) {
+          const freshStatus = await loadLlmStatus()
+          if (!isActiveContext()) return
+
+          if (!freshStatus) {
+            if (llmStatusError.value) {
+              studioError.value = getErrorMessage(err, '模型状态冲突，请刷新后重试')
+            }
+            return
+          }
+
+          if (!freshStatus.configured || !freshStatus.host) {
+            studioError.value =
+              freshStatus.reason?.trim() || getErrorMessage(err, 'AI 模型当前未配置')
+            return
+          }
+
+          if (freshStatus.host !== confirmedHost) {
+            if (!allowHostRetry) {
+              studioError.value = getErrorMessage(err, '模型接收方持续变更，请稍后重试')
+              return
+            }
+            allowHostRetry = false
+            const nextHost = freshStatus.host
+            let reconfirmed = false
+            try {
+              reconfirmed = window.confirm(
+                buildConfirmMessage(nextHost, freshStatus.model, true),
+              )
+            } catch (confirmErr: unknown) {
+              handleError(confirmErr, '无法打开外发确认对话框')
+              return
+            }
+            if (!isActiveContext()) return
+            if (!reconfirmed) {
+              studioNotice.value = `模型接收方已变更为 ${nextHost}，已取消本次 AI 生成`
+              return
+            }
+            markHostConfirmed(props.userId, nextHost)
+            confirmedHost = nextHost
+            continue
+          }
+
+          const conflictMsg = getErrorMessage(
+            err,
+            '原文片段在生成期间已发生变化，候选未入库，请核对后重试',
+          )
+          await loadDetail(pid)
+          if (isActiveContext() && !studioError.value) {
+            studioError.value = conflictMsg
+          }
+          return
+        }
+
+        handleError(err, 'AI 生成候选失败，请稍后重试')
+        return
+      }
+    }
+  } finally {
+    if (reqSeq === aiGenSeq) {
+      generatingPassageId.value = null
+      if (aiGenController === currentController) {
+        aiGenController = null
+      }
+    }
+  }
+}
+
 async function handleToggleConflict(passage: SourcePassageItem): Promise<void> {
   const pid = detail.value?.project.id
   if (!pid || busy.value) return
@@ -435,6 +759,9 @@ async function handleDeletePassage(passage: SourcePassageItem): Promise<void> {
   studioNotice.value = null
   try {
     const res = await deleteSourcePassage(pid, passage.id)
+    if (lastLlmResult.value?.passageId === passage.id) {
+      lastLlmResult.value = null
+    }
     studioNotice.value = `已删除原文并撤销 ${res.removedQuestions} 道依赖题目`
     await loadDetail(pid)
     emit('projects-changed')
@@ -514,13 +841,31 @@ function toggleAudit(qid: string): void {
   }
 }
 
+watch(
+  () => props.userId,
+  (nextId, prevId) => {
+    if (nextId !== prevId) {
+      projectSwitchSeq += 1
+      lastLlmResult.value = null
+      void loadLlmStatus()
+    }
+  },
+)
+
 onMounted(() => {
   void loadProjects()
+  void loadLlmStatus()
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   loadSeq += 1
+  llmStatusSeq += 1
+  aiGenSeq += 1
+  projectSwitchSeq += 1
   controller?.abort()
+  llmStatusController?.abort()
+  aiGenController?.abort()
 })
 </script>
 
@@ -544,7 +889,36 @@ onBeforeUnmount(() => {
     <section class="card studio-card" aria-label="个人项目">
       <div class="section-header">
         <h2 class="section-title">个人项目与审核流</h2>
-        <span class="pill pill-muted">无外部模型 · 规则校验</span>
+        <span
+          class="pill"
+          :class="llmStatus?.configured ? 'pill-green' : 'pill-muted'"
+        >
+          {{
+            loadingLlmStatus && !llmStatus
+              ? '检查 AI 状态...'
+              : llmStatus?.configured
+                ? `AI 可用 · ${llmStatus.model || '已配置'}`
+                : 'AI 未配置 · 规则校验'
+          }}
+        </span>
+      </div>
+
+      <div class="studio-llm-status-bar" role="status">
+        <span v-if="llmStatus?.configured && llmStatus.host" class="studio-location">
+          AI 接收方：{{ llmStatus.host }}（模型：{{ llmStatus.model }}）
+        </span>
+        <span v-else-if="aiUnavailableReason" class="studio-location">
+          AI 生成不可用：{{ aiUnavailableReason }}
+        </span>
+        <button
+          v-if="llmStatusError && !loadingLlmStatus"
+          type="button"
+          class="btn btn-ghost btn-sm"
+          @click="void loadLlmStatus()"
+        >
+          <RefreshCw :size="13" />
+          <span>重试状态</span>
+        </button>
       </div>
 
       <div v-if="workspaceProjects.length > 0" class="chip-scroll" role="group" aria-label="选择个人项目">
@@ -599,7 +973,7 @@ onBeforeUnmount(() => {
       </div>
       <h3 class="state-title">先创建一个个人项目</h3>
       <p class="state-desc">
-        录入原文片段后可通过确定性规则或手工圈选生成挖空题，经程序回读核验与人工审核后发布到个人练习题库。
+        录入原文片段后可通过规则抽取、AI 生成或手工圈选生成挖空题，经程序回读核验与人工审核后发布到个人练习题库。
       </p>
     </div>
 
@@ -797,6 +1171,18 @@ onBeforeUnmount(() => {
               </button>
               <button
                 type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="isAiButtonDisabled(p)"
+                :aria-busy="generatingPassageId === p.id"
+                :title="getAiButtonTitle(p)"
+                @click="handleGenerateAi(p)"
+              >
+                <RefreshCw v-if="generatingPassageId === p.id" :size="14" class="spin" />
+                <Sparkles v-else :size="14" />
+                <span>{{ generatingPassageId === p.id ? 'AI 生成中...' : 'AI 生成' }}</span>
+              </button>
+              <button
+                type="button"
                 class="btn btn-secondary btn-sm"
                 :disabled="busy || Boolean(p.superseded)"
                 @click="handleToggleConflict(p)"
@@ -804,6 +1190,80 @@ onBeforeUnmount(() => {
                 <AlertTriangle :size="14" />
                 <span>{{ p.superseded ? '已由新版替代' : p.hasConflict ? '解除冲突' : '标记冲突' }}</span>
               </button>
+            </div>
+            <div
+              v-if="aiUnavailableReason && !p.superseded"
+              class="studio-location studio-llm-hint"
+            >
+              AI 生成已禁用：{{ aiUnavailableReason }}
+            </div>
+            <div
+              v-if="lastLlmResult && lastLlmResult.passageId === p.id"
+              class="studio-llm-result"
+              role="status"
+              aria-label="AI 生成与校验结果"
+            >
+              <div class="question-row-top">
+                <div class="question-tags">
+                  <span class="pill pill-muted">AI 生成结果</span>
+                  <span v-if="lastLlmResult.model" class="pill pill-muted">
+                    {{ lastLlmResult.model }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm"
+                  @click="lastLlmResult = null"
+                >
+                  关闭
+                </button>
+              </div>
+              <div class="studio-counts-row">
+                <span
+                  class="pill"
+                  :class="lastLlmResult.created.length > 0 ? 'pill-green' : 'pill-muted'"
+                >
+                  新建 {{ lastLlmResult.created.length }}
+                </span>
+                <span class="pill pill-muted">跳过 {{ lastLlmResult.skipped }}</span>
+                <span
+                  class="pill"
+                  :class="lastLlmResult.rejected.length > 0 ? 'pill-red' : 'pill-muted'"
+                >
+                  拦截 {{ lastLlmResult.rejected.length }}
+                </span>
+              </div>
+              <div v-if="lastLlmResult.gapReason" class="studio-block-box">
+                {{ lastLlmResult.gapReason }}
+              </div>
+              <div v-if="lastLlmResult.created.length > 0" class="studio-llm-section">
+                <div class="studio-llm-section-title">
+                  已入库审核结果（{{ lastLlmResult.created.length }}）
+                </div>
+                <ul class="studio-audit-list studio-llm-list">
+                  <li v-for="item in lastLlmResult.created" :key="item.id">
+                    <strong>{{ item.keypointTitle }}</strong>（{{ item.answer }}）·
+                    {{ STATUS_LABELS[item.status] ?? item.status }} ·
+                    {{ item.publishable ? '回读通过' : '发布受阻' }}
+                    <span v-if="item.blockReasons && item.blockReasons.length > 0">
+                      （{{ item.blockReasons.join('；') }}）
+                    </span>
+                  </li>
+                </ul>
+              </div>
+              <div v-if="lastLlmResult.rejected.length > 0" class="studio-llm-section">
+                <div class="studio-llm-section-title">
+                  被拦截候选（{{ lastLlmResult.rejected.length }}）
+                </div>
+                <ul class="studio-audit-list studio-llm-list">
+                  <li
+                    v-for="(item, idx) in lastLlmResult.rejected"
+                    :key="`${idx}-${item.answer}`"
+                  >
+                    <strong>{{ item.answer || '（无效候选）' }}</strong>：{{ item.reason }}
+                  </li>
+                </ul>
+              </div>
             </div>
           </article>
         </div>
@@ -1020,3 +1480,65 @@ onBeforeUnmount(() => {
     </template>
   </section>
 </template>
+
+<style scoped>
+.studio-llm-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.studio-llm-hint {
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.studio-llm-result {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.studio-llm-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.studio-llm-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.studio-llm-list {
+  margin: 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.studio-llm-list li {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+</style>
