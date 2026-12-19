@@ -26,6 +26,8 @@ export interface ChapterItem {
   title: string
 }
 
+export type QuestionKind = 'cloze' | 'single' | 'multi' | 'judge' | 'short' | 'card'
+
 export interface QuestionItem {
   id: string
   stableId: string
@@ -33,6 +35,9 @@ export interface QuestionItem {
   chapterId: string
   before: string
   after: string
+  kind?: QuestionKind
+  options?: string[]
+  proposal?: string
   done: boolean
   wrong: boolean
   star: boolean
@@ -130,6 +135,7 @@ export interface ReviewAuditLogItem {
 }
 
 export interface ReviewQuestionItem {
+  kind?: QuestionKind
   id: string
   stableId: string
   projectId: string
