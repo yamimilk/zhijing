@@ -427,7 +427,10 @@ def test_generate_success_uses_real_http_chat_completions_and_audits(engine, mon
             for item in created:
                 assert item["before"] + item["answer"] + item["after"] == content
                 assert item["status"] == "pending_review"
-                assert item["publishable"] is True
+                assert item["publishable"] is False
+                assert item["verdict"]["passed"] is False
+                assert alice.post(f"/api/workspace/projects/{pid}/questions/{item['id']}/transition",
+                                  json={"action": "approve"}).status_code == 400
                 assert item["keypointTitle"]
             assert SYNTH_KEY not in resp.text
             assert SYNTH_KEY not in caplog.text

@@ -90,16 +90,10 @@ def test_cancel_resume_review_gate(client, monkeypatch):
     job = action("start", kind="generate")
     assert started.wait(3)
     action("cancel", id=job["id"])
-    gate.set()
     finish("cancelled")
-    # Allow the cancelled request to return before retrying.
-    from apps.api.llm import _active
-    for _ in range(100):
-        if not _active:
-            break
-        time.sleep(.02)
     assert not client.get(path).json()["questions"]
     action("retry", id=job["id"])
+    gate.set()
     finish("completed")
     q = client.get(path).json()["questions"][0]
     def approve():

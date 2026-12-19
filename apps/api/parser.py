@@ -691,7 +691,7 @@ def _parse_pdf(filename: str, data: bytes) -> dict:
             "error": "检测到加密 PDF，暂不支持自动解析，请替换为未加密版本",
             "passages": [],
         }
-    if re.search(rb"startxref\s+\d+\s+%%EOF\s*$", data[-2048:]):
+    if re.search(rb"startxref\s+\d+\s+%%EOF", data):
         return _parse_standard_pdf(filename, data)
     if re.search(rb"/Type\s*/ObjStm\b", data):
         return {

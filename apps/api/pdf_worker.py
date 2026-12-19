@@ -19,7 +19,11 @@ def pages(data):
                     raise ValueError
                 text = textpage.get_text_bounded().strip()
                 textpage.close()
-                scanned = not text
+                images = page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE])
+                scanned = not text or any(
+                    (right-left)*(top-bottom) > page.get_width()*page.get_height()*0.45
+                    for left, bottom, right, top in (obj.get_bounds() for obj in images)
+                )
                 if scanned:
                     if ocr is None:
                         from rapidocr import RapidOCR
@@ -29,7 +33,7 @@ def pages(data):
                         raise ValueError
                     bitmap = page.render(scale=min(3, 2048 / max(width, height)))
                     result = ocr(bitmap.to_numpy())
-                    text = "\n".join(result.txts or ())
+                    text = "\n".join(result.txts or ()) or text
                     bitmap.close()
                 budget -= len(text)
                 if budget < 0:

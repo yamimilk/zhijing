@@ -2,6 +2,8 @@
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections import defaultdict
 from uuid import uuid4
 
@@ -35,7 +37,7 @@ def corpus(c, pid):
 
 
 def sentences(content):
-    for part in re.finditer(r"[^。！？；\n.!?;]{1,500}", content):
+    for part in re.finditer(r"(?:[^。！？；\n.!?;]|\.(?=\d)){1,500}", content):
         quote = part.group().strip()
         if quote:
             yield quote
@@ -81,6 +83,30 @@ def blocked(items):
     return {x[k] for x in items.values() for k in ("leftId", "rightId")}
 
 
+_cache = OrderedDict()
+_lock = threading.Lock()
+
+
+def excluded_ids(c, pid):
+    # Immutable passage IDs + version hashes. Only cache identifiers, never source text.
+    rows = sql(c, """SELECT s.id,s.source_hash FROM source_passages s
+        LEFT JOIN source_documents d ON d.id=s.document_id WHERE s.project_id=:p AND
+        (s.document_id IS NULL OR s.version=d.version) ORDER BY s.id""", p=pid).all()
+    if len(rows) < 2:
+        return set()
+    resolved = sql(c, "SELECT resolved FROM learning_state WHERE project_id=:p", p=pid).scalar()
+    key = (pid, tuple(rows), tuple(resolved or []))
+    with _lock:
+        if key in _cache:
+            return _cache[key]
+    result = blocked(conflicts(c, pid, corpus(c, pid)))
+    with _lock:
+        _cache[key] = result
+        if len(_cache) > 128:
+            _cache.popitem(last=False)
+    return result
+
+
 def check_publication(c, pid, q):
     require(q.passage_id not in blocked(conflicts(c, pid, corpus(c, pid))), "存在未决跨资料冲突")
     require(q.verdict is None or q.verdict["passed"], "独立语义审核尚未通过")
@@ -117,7 +143,7 @@ def scan(c, pid, sources):
 
 def manage(c, pid, sources, action, data):
     tree = chapters(c, pid)
-    key = field(data, "id") if "id" in data else None
+    key = field(data, "id") if data.get("id") is not None else None
     if action == "scan":
         scan(c, pid, sources)
     elif action == "resolve":

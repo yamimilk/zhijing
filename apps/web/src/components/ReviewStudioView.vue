@@ -1515,6 +1515,8 @@ onBeforeUnmount(() => {
               <span>{{ q.before }}</span>
               <mark class="studio-highlight">{{ q.answer }}</mark>
               <span>{{ q.after }}</span>
+              <span v-if="q.options?.length"><br />备选项 · {{ q.options.join('、') }}</span>
+              <span v-if="q.proposal"><br />判断拟填 · {{ q.proposal }}</span>
             </p>
             <div class="studio-kind-row">
               <label class="studio-location" :for="`studio-kind-${q.id}`">题型</label>

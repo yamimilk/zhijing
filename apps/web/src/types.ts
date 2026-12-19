@@ -136,6 +136,8 @@ export interface ReviewAuditLogItem {
 
 export interface ReviewQuestionItem {
   kind?: QuestionKind
+  options?: string[]
+  proposal?: string
   id: string
   stableId: string
   projectId: string

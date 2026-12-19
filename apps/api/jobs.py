@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from . import llm
-from .learning import sql, require, field, config, blocked, conflicts, corpus
+from .learning import sql, require, field, config, blocked, conflicts, excluded_ids
 from .review import verify_cloze_evidence
 from .formats import presentation
 
@@ -38,8 +38,21 @@ def schedule(c, pid, sources, action, data):
     require(not sql(c, """SELECT id FROM learning_jobs WHERE project_id=:p
                 AND status IN ('queued','running')""", p=pid).first(), "已有进行中的任务")
     if action == "retry":
-        sql(c, """UPDATE learning_jobs SET status='queued',message='',failed=0,
-            attempt=attempt+1,touched=now() WHERE id=:i""", i=job.id)
+        remaining = []
+        for sid, offset, qid, version in job.remaining:
+            if sid not in sources:
+                continue
+            if qid:
+                q = sql(c, """SELECT version,verdict FROM review_questions WHERE id=:i
+                    AND passage_id=:s AND status='pending_review' FOR UPDATE""", i=qid, s=sid).first()
+                if not q or (q.verdict and q.verdict["passed"]):
+                    continue
+                version = q.version
+            remaining.append([sid, offset, qid, version])
+        require(remaining, "原任务已失效，请对当前资料重新启动")
+        sql(c, """UPDATE learning_jobs SET status='queued',message='',failed=0,remaining=CAST(:v AS jsonb),
+            total=:total,attempt=attempt+1,touched=now() WHERE id=:i""",
+            i=job.id, v=json.dumps(remaining), total=job.total-len(job.remaining)+len(remaining))
         return job.id, job.attempt+1, cfg
     excluded = blocked(conflicts(c, pid, sources))
     valid = {s.id for s in sources.values() if not s.has_conflict and s.id not in excluded}
@@ -49,7 +62,7 @@ def schedule(c, pid, sources, action, data):
     else:
         items = [[q.passage_id, 0, q.id, q.version] for q in sql(c, """SELECT * FROM review_questions
             WHERE project_id=:p AND status='pending_review' ORDER BY id FOR UPDATE""", p=pid)
-                 if q.passage_id in valid]
+                 if q.passage_id in valid and not (q.verdict and q.verdict["passed"])]
         if items:
             sql(c, "UPDATE review_questions SET verdict=CAST(:v AS jsonb) WHERE id=ANY(:ids)",
                 v=WAITING, ids=[x[2] for x in items])
@@ -73,7 +86,7 @@ def run(engine, pid, uid, lock, spans, store, key, attempt, cfg):
     def snapshot(c, item):
         sid, offset, qid, version = item
         s, old = lock(c, uid, pid, sid)
-        require(not old and not s.has_conflict and sid not in blocked(conflicts(c, pid, corpus(c, pid))))
+        require(not old and not s.has_conflict and sid not in excluded_ids(c, pid))
         if not qid:
             return s, s.content[offset:offset+6000]
         q = sql(c, """SELECT * FROM review_questions WHERE id=:i AND passage_id=:s AND version=:v
@@ -89,7 +102,7 @@ def run(engine, pid, uid, lock, spans, store, key, attempt, cfg):
             if not job:
                 return
             sql(c, "UPDATE learning_jobs SET status='running' WHERE id=:i", i=key)
-        with llm.generation_slot(uid):
+        with llm.generation_slot(uid, wait=True):
             for item in job.remaining:
                 sid, offset, qid, _ = item
                 try:
@@ -118,9 +131,7 @@ def run(engine, pid, uid, lock, spans, store, key, attempt, cfg):
                                 v.update(verify_cloze_evidence(s.content, v["startOffset"], v["endOffset"],
                                          passage_has_conflict=False, conflict_note=""))
                                 require(v["publishable"])
-                            for q in store(c, s, uid, valid, "extract_llm", cfg.model):
-                                sql(c, "UPDATE review_questions SET verdict=CAST(:v AS jsonb) WHERE id=:i",
-                                    i=q["id"], v=WAITING)
+                            store(c, s, uid, valid, "extract_llm", cfg.model)
                         current.remaining.remove(item)
                         sql(c, "UPDATE learning_jobs SET remaining=CAST(:v AS jsonb),touched=now() WHERE id=:i",
                             i=key, v=json.dumps(current.remaining))

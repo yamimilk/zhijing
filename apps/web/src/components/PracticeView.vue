@@ -473,7 +473,7 @@ watch(
     submitError.value = null
     lastAttemptAnswer.value = null
     lastAttemptIsFlip.value = false
-    showSource.value = true
+    showSource.value = false
   },
 )
 
@@ -503,7 +503,7 @@ watch(currentQuestionId, () => {
   submitError.value = null
   lastAttemptAnswer.value = null
   lastAttemptIsFlip.value = false
-  showSource.value = true
+  showSource.value = false
 })
 
 async function sendAnswer(
@@ -545,7 +545,7 @@ async function sendAnswer(
         ...cardPreviews.value,
         [requestQuestionId]: response,
       }
-      showSource.value = true
+      showSource.value = false
       return
     }
 
@@ -573,7 +573,7 @@ async function sendAnswer(
         response: mergedResponse,
       },
     }
-    showSource.value = true
+    showSource.value = false
     emit('answered', {
       questionId: requestQuestionId,
       correct: mergedResponse.correct,
@@ -698,7 +698,7 @@ function handleRedoCurrent(): void {
   submitError.value = null
   lastAttemptAnswer.value = null
   lastAttemptIsFlip.value = false
-  showSource.value = true
+  showSource.value = false
 }
 
 function handleExit(): void {
