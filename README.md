@@ -1,6 +1,6 @@
 # 知径 · Zhijing
 
-移动优先的通用资料刷题应用，使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本机或可信内网使用。已实现多账号登录与数据隔离、合成演示题库（apps/api/demo.json）、资料上传解析（TXT / Markdown / DOCX / PDF）、规则考点抽取、原文证据校验与人工审核，审核通过的题目进入练习题库（答错或主动收藏后再进入错题本与收藏夹）。AI 模型生成候选正在 P4 实施。
+移动优先的通用资料刷题应用，使用 Vue 3、FastAPI、SQLAlchemy、Alembic 和 PostgreSQL 17。当前仅供本机或可信内网使用。已实现多账号登录与数据隔离、合成演示题库（apps/api/demo.json）、资料上传解析（TXT / Markdown / DOCX / PDF）、规则考点抽取、原文证据校验与人工审核，审核通过的题目进入练习题库（答错或主动收藏后再进入错题本与收藏夹）。审核工作台支持[AI 候选题生成](docs/P4-1-llm-contract.md)。未配置时保留规则抽取与手工出题。确认后才会将所选片段发送给指定接收方，结果仍需人工审核。
 
 ## 首次启动
 
@@ -20,7 +20,7 @@ npm run dev
 
 - npm run db 只启动本机 PostgreSQL，端口 55432，卷 zhijing_pgdata。密码自动写到用户主目录 .zhijing/pg-password。请妥善保管，移除文件不会更改现有数据库密码。不要删除卷。
 - 外部实例可用环境变量 DATABASE_URL 指向专用数据库，格式为 postgresql+psycopg://USER:PASSWORD@HOST:PORT/DB。此时跳过 npm run db。应用启动前自动执行 Alembic upgrade head，须有建表权限。不要使用生产数据运行测试。
-- 旧联调版迁移：先停止旧服务，备份用户目录 .zhijing/demo-v1.sqlite。启动数据库，核实目标为空或允许补写，运行 node scripts/python.mjs apps.api import。只读导入同机旧记录，按档案、项目、题目去重，已有记录优先。未知题号或非法状态会触发整批回滚。静态原型的浏览器记录独立，不参与迁移。
+- 旧联调版迁移：先停止旧服务，备份用户目录 .zhijing/demo-v1.sqlite。启动数据库，核实目标为空或允许补写，运行 node scripts/python.mjs apps.api import。只读导入同机旧记录，按档案、项目、题目去重，已有记录优先。未知题号或非法状态会触发整批回滚。旧版共享进度不会自动归属任何账号。确认归属后可用 node scripts/python.mjs apps.api claim-demo <用户名> 认领到对应账号。静态原型的浏览器记录独立，不参与迁移。
 - 回退时先停止新服务并备份 PostgreSQL，使用 P1 提交 a0a2b9f 与原 SQLite 快照。新产生的数据不会自动反向同步。
 
 ## 验证

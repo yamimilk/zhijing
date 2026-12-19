@@ -1374,6 +1374,7 @@ onMounted(() => {
 
       <!-- Tab 4: 审核工作台 -->
       <ReviewStudioView
+        :user-id="currentUser.id"
         v-else-if="activeTab === 'studio'"
         :key="`studio-${currentUser.id}`"
         @unauthorized="handleUnauthorized"

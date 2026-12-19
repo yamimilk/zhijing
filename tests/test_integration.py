@@ -10,7 +10,7 @@ import uvicorn
 from apps.api.main import create_app
 
 
-@pytest.mark.parametrize("file", ["api.test.mjs", "mobile.test.mjs"])
+@pytest.mark.parametrize("file", ["api.test.mjs", "mobile.test.mjs", "llm-mobile.test.mjs"])
 def test_original_suite(engine, file):
     server = uvicorn.Server(uvicorn.Config(create_app(engine), log_level="warning"))
     with socket.socket() as sock:
