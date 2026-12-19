@@ -11,6 +11,9 @@ from apps.api.main import create_app
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     monkeypatch.setenv("ZHIJING_UPLOAD_DIR", str(tmp_path / "uploads"))
+    import base64
+    import secrets
+    monkeypatch.setenv("ZHIJING_VAULT_KEY", base64.b64encode(secrets.token_bytes(32)).decode())
     name = "test_" + uuid.uuid4().hex
     admin = engine_for()
     with admin.begin() as conn:

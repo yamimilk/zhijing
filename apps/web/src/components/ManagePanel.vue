@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
+import PersonalModels from './PersonalModels.vue'
 import type {
   QuestionKind,
   ReviewQuestionItem,
@@ -724,7 +725,7 @@ function formatDateCompact(iso: string): string {
 }
 
 // =====================================================================
-// 4. 模型配置（仅选服务端预设 ID，不采集密钥）
+// 4. 模型配置（账号级个人密钥 + 管理员预设配置）
 // =====================================================================
 const modelProfiles = ref<ModelProfile[]>([])
 const selectedGenerate = ref('')
@@ -743,6 +744,10 @@ const modelsNotice = ref('')
 const modelsDirty = computed(
   () => selectedGenerate.value !== savedGenerate.value || selectedReview.value !== savedReview.value,
 )
+
+function handlePersonalModelsChanged(): void {
+  emit('models')
+}
 
 async function loadModelsConfig(): Promise<void> {
   modelsLoading.value = true
@@ -787,7 +792,7 @@ async function handleSaveModels(): Promise<void> {
     }
     savedGenerate.value = selectedGenerate.value
     savedReview.value = selectedReview.value
-    modelsNotice.value = '模型分配已保存'
+    modelsNotice.value = '预设模型分配已保存'
     emit('models')
   } catch (err) {
     modelsError.value = toErrorMessage(err)
@@ -1324,7 +1329,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <!-- ==================== 4. 模型配置（仅预设 ID，无密钥输入） ==================== -->
+      <!-- ==================== 4. 模型配置（账号级个人密钥 + 管理员预设） ==================== -->
       <div class="mp-section">
         <button
           type="button"
@@ -1332,119 +1337,139 @@ onMounted(() => {
           :aria-expanded="openSections.models"
           @click="toggleSection('models')"
         >
-          <span class="mp-sec-title">模型配置</span><small>账号默认</small>
+          <span class="mp-sec-title-wrap">
+            <span class="mp-sec-title">模型配置</span>
+            <small class="mp-sec-sub">账号个人 / 管理员预设</small>
+          </span>
           <span class="mp-sec-meta">
             <span v-if="modelsError && !openSections.models" class="mp-meta-error">加载出错</span>
-            <span v-else>{{ modelsLoaded ? `${modelProfiles.length} 个预设` : '服务端预设' }}</span>
+            <span v-else>{{ modelsLoaded ? `${modelProfiles.length} 个预设` : '账号与预设' }}</span>
             <span class="mp-chevron" :class="{ open: openSections.models }" aria-hidden="true">▾</span>
           </span>
         </button>
 
         <div v-if="openSections.models" class="mp-sec-body">
-          <div class="mp-row-between">
-            <span class="mp-hint">仅选择服务端预设 ID，不采集任何密钥</span>
-            <button
-              type="button"
-              class="mp-btn mp-btn-xs"
-              :disabled="modelsLoading"
-              @click="loadModelsConfig"
-            >
-              {{ modelsLoading ? '刷新中…' : '刷新' }}
-            </button>
+          <div class="mp-hint">
+            生效优先级：项目个人 &gt; 账号个人 &gt; 管理员预设；未设置个人配置时自动回退下级。
           </div>
 
-          <div v-if="modelsError" class="mp-alert mp-alert-error" role="alert">
-            <span>{{ modelsError }}</span>
-            <button type="button" class="mp-alert-close" aria-label="关闭错误" @click="modelsError = ''">×</button>
-          </div>
-          <div v-if="modelsNotice" class="mp-alert mp-alert-success" role="status">
-            <span>{{ modelsNotice }}</span>
-            <button type="button" class="mp-alert-close" aria-label="关闭提示" @click="modelsNotice = ''">×</button>
-          </div>
-
-          <div v-if="modelsLoading && !modelsLoaded" class="mp-empty">正在加载模型预设…</div>
-
-          <template v-else>
-            <div class="mp-field">
-              <label class="mp-label" for="mp-model-gen">出题模型（generate）</label>
-              <select
-                id="mp-model-gen"
-                v-model="selectedGenerate"
-                class="mp-select"
-                :disabled="modelsSaving || modelProfiles.length === 0"
-              >
-                <option value="" disabled>请选择预设</option>
-                <option v-for="p in modelProfiles" :key="p.id" :value="p.id">
-                  {{ p.title }} · {{ p.model }}{{ p.configured ? '' : '（未配置）' }}
-                </option>
-              </select>
+          <div class="mp-subcard">
+            <div class="mp-row-between">
+              <span class="mp-subcard-title">账号级个人密钥</span>
+              <span class="mp-hint">未设回退管理员预设</span>
             </div>
+            <PersonalModels @changed="handlePersonalModelsChanged" />
+          </div>
 
-            <div class="mp-field">
-              <label class="mp-label" for="mp-model-rev">审题模型（review）</label>
-              <select
-                id="mp-model-rev"
-                v-model="selectedReview"
-                class="mp-select"
-                :disabled="modelsSaving || modelProfiles.length === 0"
-              >
-                <option value="" disabled>请选择预设</option>
-                <option v-for="p in modelProfiles" :key="p.id" :value="p.id">
-                  {{ p.title }} · {{ p.model }}{{ p.configured ? '' : '（未配置）' }}
-                </option>
-              </select>
-            </div>
-
-            <div class="mp-actions">
+          <div class="mp-subcard">
+            <div class="mp-row-between">
+              <span class="mp-subcard-title">管理员预设配置</span>
               <button
                 type="button"
-                class="mp-btn mp-btn-primary"
-                :disabled="modelsSaving || !modelsDirty || modelProfiles.length === 0"
-                @click="handleSaveModels"
+                class="mp-btn mp-btn-xs"
+                :disabled="modelsLoading"
+                @click="loadModelsConfig"
               >
-                {{ modelsSaving ? '保存中…' : '保存模型配置' }}
+                {{ modelsLoading ? '刷新中…' : '刷新' }}
               </button>
             </div>
+            <div class="mp-hint">
+              以下仅选择管理员提供的服务端预设 ID，不涉及个人密钥；账号与项目均未设置个人模型时作为默认回退生效。
+            </div>
 
-            <div v-if="modelProfiles.length === 0" class="mp-empty">服务端暂无可用模型预设</div>
+            <div v-if="modelsError" class="mp-alert mp-alert-error" role="alert">
+              <span>{{ modelsError }}</span>
+              <button type="button" class="mp-alert-close" aria-label="关闭错误" @click="modelsError = ''">×</button>
+            </div>
+            <div v-if="modelsNotice" class="mp-alert mp-alert-success" role="status">
+              <span>{{ modelsNotice }}</span>
+              <button type="button" class="mp-alert-close" aria-label="关闭提示" @click="modelsNotice = ''">×</button>
+            </div>
 
-            <ul v-else class="mp-profile-list">
-              <li v-for="p in modelProfiles" :key="p.id" class="mp-profile-item">
-                <div class="mp-profile-top">
-                  <div class="mp-profile-info">
-                    <div class="mp-profile-title-row">
-                      <strong>{{ p.title }}</strong>
-                      <span
-                        class="mp-tag"
-                        :class="p.configured ? 'mp-tag-ok' : 'mp-tag-warn'"
-                      >
-                        {{ p.configured ? '已配置' : '未配置' }}
-                      </span>
-                      <span v-if="savedGenerate === p.id" class="mp-tag mp-tag-accent">出题</span>
-                      <span v-if="savedReview === p.id" class="mp-tag mp-tag-accent">审题</span>
-                    </div>
-                    <div class="mp-profile-meta">模型：{{ p.model }}</div>
-                    <div class="mp-profile-meta">主机：{{ p.host || '未设置' }}</div>
-                  </div>
-                  <button
-                    type="button"
-                    class="mp-btn mp-btn-xs mp-btn-nowrap"
-                    :disabled="probingId !== null"
-                    @click="handleProbeModel(p)"
-                  >
-                    {{ probingId === p.id ? '探测中…' : '探测' }}
-                  </button>
-                </div>
-                <div
-                  v-if="probeStatus[p.id]"
-                  class="mp-probe-result"
-                  :class="probeStatus[p.id].ok ? 'ok' : 'fail'"
+            <div v-if="modelsLoading && !modelsLoaded" class="mp-empty">正在加载管理员预设…</div>
+
+            <template v-else>
+              <div class="mp-field">
+                <label class="mp-label" for="mp-model-gen">出题模型（generate）</label>
+                <select
+                  id="mp-model-gen"
+                  v-model="selectedGenerate"
+                  class="mp-select"
+                  :disabled="modelsSaving || modelProfiles.length === 0"
                 >
-                  {{ probeStatus[p.id].text }}
-                </div>
-              </li>
-            </ul>
-          </template>
+                  <option value="" disabled>请选择预设</option>
+                  <option v-for="p in modelProfiles" :key="p.id" :value="p.id">
+                    {{ p.title }} · {{ p.model }}{{ p.configured ? '' : '（未配置）' }}
+                  </option>
+                </select>
+              </div>
+
+              <div class="mp-field">
+                <label class="mp-label" for="mp-model-rev">审题模型（review）</label>
+                <select
+                  id="mp-model-rev"
+                  v-model="selectedReview"
+                  class="mp-select"
+                  :disabled="modelsSaving || modelProfiles.length === 0"
+                >
+                  <option value="" disabled>请选择预设</option>
+                  <option v-for="p in modelProfiles" :key="p.id" :value="p.id">
+                    {{ p.title }} · {{ p.model }}{{ p.configured ? '' : '（未配置）' }}
+                  </option>
+                </select>
+              </div>
+
+              <div class="mp-actions">
+                <button
+                  type="button"
+                  class="mp-btn mp-btn-primary"
+                  :disabled="modelsSaving || !modelsDirty || modelProfiles.length === 0"
+                  @click="handleSaveModels"
+                >
+                  {{ modelsSaving ? '保存中…' : '保存模型配置' }}
+                </button>
+              </div>
+
+              <div v-if="modelProfiles.length === 0" class="mp-empty">服务端暂无可用模型预设</div>
+
+              <ul v-else class="mp-profile-list">
+                <li v-for="p in modelProfiles" :key="p.id" class="mp-profile-item">
+                  <div class="mp-profile-top">
+                    <div class="mp-profile-info">
+                      <div class="mp-profile-title-row">
+                        <strong>{{ p.title }}</strong>
+                        <span
+                          class="mp-tag"
+                          :class="p.configured ? 'mp-tag-ok' : 'mp-tag-warn'"
+                        >
+                          {{ p.configured ? '已配置' : '未配置' }}
+                        </span>
+                        <span v-if="savedGenerate === p.id" class="mp-tag mp-tag-accent">出题</span>
+                        <span v-if="savedReview === p.id" class="mp-tag mp-tag-accent">审题</span>
+                      </div>
+                      <div class="mp-profile-meta">模型：{{ p.model }}</div>
+                      <div class="mp-profile-meta">主机：{{ p.host || '未设置' }}</div>
+                    </div>
+                    <button
+                      type="button"
+                      class="mp-btn mp-btn-xs mp-btn-nowrap"
+                      :disabled="probingId !== null"
+                      @click="handleProbeModel(p)"
+                    >
+                      {{ probingId === p.id ? '探测中…' : '探测' }}
+                    </button>
+                  </div>
+                  <div
+                    v-if="probeStatus[p.id]"
+                    class="mp-probe-result"
+                    :class="probeStatus[p.id].ok ? 'ok' : 'fail'"
+                  >
+                    {{ probeStatus[p.id].text }}
+                  </div>
+                </li>
+              </ul>
+            </template>
+          </div>
         </div>
       </div>
     </div>
@@ -1647,10 +1672,24 @@ onMounted(() => {
   background: var(--mp-bg-subtle);
 }
 
+.mp-sec-title-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .mp-sec-title {
   font-weight: 600;
   font-size: 13px;
   min-width: 0;
+}
+
+.mp-sec-sub {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--mp-text-muted);
 }
 
 .mp-sec-meta {

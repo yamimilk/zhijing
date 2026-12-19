@@ -571,9 +571,6 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                     sa.and_(user_projects.c.id == pid, user_projects.c.user_id == user["id"])
                 )
             )
-        import os
-        for slot in project.personal_models.values():
-            os.environ.pop(slot["ref"], None)
         for relpath in blobs_to_delete:
             delete_private_blob(relpath)
         return {"ok": True}

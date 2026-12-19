@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { reactive, ref, watch } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 type Role = 'generate' | 'review'
 type Provider = 'deepseek' | 'openai' | 'gemini'
 interface RoleCfg { provider: Provider; model: string; configured: boolean }
@@ -7,7 +7,7 @@ interface PersonalCfg { generate: RoleCfg | null; review: RoleCfg | null }
 
 const ROLES: { id: Role; label: string }[] = [{ id: 'generate', label: '生成' }, { id: 'review', label: '审核' }]
 const PROVIDERS: Provider[] = ['deepseek', 'openai', 'gemini']
-const props = defineProps<{ pid: string }>()
+const props = defineProps<{ pid?: string }>()
 const emit = defineEmits<{ (e: 'changed'): void }>()
 
 const open = ref(false), busy = ref(false), err = ref(''), msg = ref('')
@@ -16,31 +16,47 @@ const cfg = ref<PersonalCfg>({ generate: null, review: null })
 const form = reactive<{ role: Role; provider: Provider; model: string; apiKey: string }>({ role: 'generate', provider: 'deepseek', model: '', apiKey: '' })
 let seq = 0
 
-const apiUrl = () => `/api/workspace/projects/${encodeURIComponent(props.pid)}/personal`
+const pid = computed(() => props.pid?.trim() || '')
+const isProject = computed(() => pid.value.length > 0)
+const apiUrl = () => (isProject.value ? `/api/workspace/projects/${encodeURIComponent(pid.value)}/personal` : '/api/workspace/personal')
 const roleLabel = (r: Role) => (r === 'generate' ? '生成' : '审核')
 const statusCls = (c: RoleCfg | null) => (!c ? 'def' : c.configured ? 'ok' : 'warn')
-const statusTag = (c: RoleCfg | null) => (!c ? '默认' : c.configured ? '已配' : '需重填')
-const statusVal = (c: RoleCfg | null) => (c ? `${c.provider}/${c.model}` : '沿用账号默认')
-const setCfg = (d?: Partial<PersonalCfg> | null) => { cfg.value = { generate: d?.generate ?? null, review: d?.review ?? null } }
-const errText = (e: unknown, fb: string) => (e instanceof Error ? e.message : fb)
+const statusTag = (c: RoleCfg | null) => (!c ? '默认' : c.configured ? '已配' : '未配')
+const statusVal = (c: RoleCfg | null) => (c ? `${c.provider}/${c.model}` : isProject.value ? '未设置，回退账号个人/预设' : '未设置，回退管理员预设')
+const scopeNote = computed(() =>
+  isProject.value
+    ? '密钥由后端加密保存，不回显；优先级：项目个人 > 账号个人 > 管理员预设，未设角色自动回退；生成与审核模型名须不同。'
+    : '账号级个人密钥由后端加密保存，不回显；优先级：项目个人 > 账号个人 > 管理员预设，未设角色回退管理员预设；生成与审核模型名须不同。',
+)
+const toRoleCfg = (c?: Partial<RoleCfg> | null): RoleCfg | null =>
+  c && typeof c.provider === 'string' && typeof c.model === 'string'
+    ? { provider: c.provider as Provider, model: c.model, configured: Boolean(c.configured) }
+    : null
+const setCfg = (d?: Partial<PersonalCfg> | null) => { cfg.value = { generate: toRoleCfg(d?.generate), review: toRoleCfg(d?.review) } }
+const errText = (e: unknown, fb: string) => (e instanceof Error && e.message ? e.message : fb)
 
 function pick(r: Role) {
   const cur = cfg.value[r]
-  form.role = r; form.provider = cur?.provider ?? 'deepseek'; form.model = cur?.model ?? ''; form.apiKey = ''
+  form.role = r
+  form.provider = cur?.provider && PROVIDERS.includes(cur.provider) ? cur.provider : 'deepseek'
+  form.model = cur?.model ?? ''
+  form.apiKey = ''
   confirmDel.value = null; err.value = ''; msg.value = ''
 }
 async function request<T>(path: string, init?: RequestInit): Promise<T | null> {
   const res = await fetch(path, init)
   const data = await res.json().catch(() => null)
-  if (!res.ok) throw new Error(data?.error || `请求失败(${res.status})`)
+  const errMsg = data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+    ? (data as { error: string }).error.trim()
+    : ''
+  if (!res.ok) throw new Error(errMsg || `请求失败(${res.status})`)
+  if (errMsg) throw new Error(errMsg)
   return data as T | null
 }
 
 async function load() {
   const id = ++seq
-  setCfg(); pick(form.role); busy.value = false
-  if (!props.pid) return
-  busy.value = true
+  setCfg(); pick(form.role); busy.value = true
   try {
     const d = await request<PersonalCfg>(apiUrl())
     if (id === seq) { setCfg(d); pick(form.role) }
@@ -48,12 +64,12 @@ async function load() {
   finally { if (id === seq) busy.value = false }
 }
 async function save() {
-  if (!props.pid) return
   err.value = ''; msg.value = ''
   const m = form.model.trim(), k = form.apiKey.trim()
   if (!m || !k) { err.value = !m ? '请填写模型名' : '请填写 API Key'; return }
   const other = cfg.value[form.role === 'generate' ? 'review' : 'generate']
   if (other?.model && other.model.trim().toLowerCase() === m.toLowerCase()) { err.value = '生成与审核模型名必须不同'; return }
+  form.apiKey = ''
   const id = ++seq; busy.value = true
   try {
     const d = await request<PersonalCfg>(apiUrl(), {
@@ -61,13 +77,14 @@ async function save() {
       body: JSON.stringify({ role: form.role, provider: form.provider, model: m, apiKey: k }),
     })
     if (id !== seq) return
-    setCfg(d); form.model = cfg.value[form.role]?.model ?? m; form.apiKey = ''; confirmDel.value = null
+    if (d && ('generate' in d || 'review' in d)) setCfg(d)
+    else cfg.value = { ...cfg.value, [form.role]: { provider: form.provider, model: m, configured: true } }
+    form.model = cfg.value[form.role]?.model ?? m; form.apiKey = ''; confirmDel.value = null
     msg.value = `${roleLabel(form.role)}模型已保存`; emit('changed')
   } catch (e) { if (id === seq) err.value = errText(e, '保存失败') }
   finally { if (id === seq) busy.value = false }
 }
 async function remove(r: Role) {
-  if (!props.pid) return
   const id = ++seq; err.value = ''; msg.value = ''; busy.value = true
   try {
     const d = await request<Partial<PersonalCfg>>(`${apiUrl()}/${r}`, { method: 'DELETE' })
@@ -79,14 +96,17 @@ async function remove(r: Role) {
   } catch (e) { if (id === seq) err.value = errText(e, '删除失败') }
   finally { if (id === seq) busy.value = false }
 }
-watch(() => props.pid, load, { immediate: true })
+watch(pid, load, { immediate: true })
 watch(open, (v) => { if (!v) { form.apiKey = ''; confirmDel.value = null } })
 </script>
 
 <template>
   <section class="pm">
     <button type="button" class="pm-hd" :aria-expanded="open" @click="open = !open">
-      <span class="pm-title">个人模型</span>
+      <span class="pm-hd-left">
+        <span class="pm-title">个人模型</span>
+        <span class="pm-scope">{{ isProject ? '项目级' : '账号级' }}</span>
+      </span>
       <span class="pm-badges">
         <span v-for="r in ROLES" :key="r.id" class="pm-b" :class="statusCls(cfg[r.id])">{{ r.label }}:{{ statusTag(cfg[r.id]) }}</span>
         <span class="pm-arr">{{ open ? '▾' : '▸' }}</span>
@@ -117,13 +137,13 @@ watch(open, (v) => { if (!v) { form.apiKey = ''; confirmDel.value = null } })
           <input v-model.trim="form.model" class="pm-in" placeholder="模型名" :disabled="busy" autocomplete="off" />
         </div>
         <div class="pm-grid key">
-          <input v-model="form.apiKey" type="password" class="pm-in" placeholder="API Key（重启后需重填）" :disabled="busy" autocomplete="new-password" />
-          <button type="submit" class="pm-btn pri" :disabled="busy || !pid">{{ busy ? '处理中' : '保存' }}</button>
+          <input v-model="form.apiKey" type="password" class="pm-in" placeholder="API Key" :disabled="busy" autocomplete="new-password" />
+          <button type="submit" class="pm-btn pri" :disabled="busy">{{ busy ? '处理中' : '保存' }}</button>
         </div>
       </form>
       <p v-if="err" class="pm-msg err" role="alert">{{ err }}</p>
       <p v-else-if="msg" class="pm-msg ok">{{ msg }}</p>
-      <p class="pm-note">密钥仅存本机进程环境变量，重启需重填；生成与审核模型名须不同，未设角色沿用账号默认。</p>
+      <p class="pm-note">{{ scopeNote }}</p>
     </div>
   </section>
 </template>
@@ -132,7 +152,8 @@ watch(open, (v) => { if (!v) { form.apiKey = ''; confirmDel.value = null } })
 .pm { border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; font-size: 13px; color: #1e293b; overflow: hidden; }
 .pm * { box-sizing: border-box; }
 .pm-hd { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 9px 10px; border: 0; background: #f8fafc; cursor: pointer; text-align: left; }
-.pm-title { font-weight: 600; white-space: nowrap; } .pm-arr { color: #64748b; margin-left: 2px; }
+.pm-hd-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.pm-title { font-weight: 600; white-space: nowrap; } .pm-scope { font-size: 11px; color: #64748b; white-space: nowrap; } .pm-arr { color: #64748b; margin-left: 2px; }
 .pm-badges, .pm-cfm { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
 .pm-bd, .pm-form { display: flex; flex-direction: column; gap: 6px; } .pm-bd { padding: 8px 10px; border-top: 1px solid #e2e8f0; }
 .pm-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid #e2e8f0; border-radius: 8px; } .pm-row.active { border-color: #3b82f6; background: #eff6ff; }

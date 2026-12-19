@@ -226,6 +226,13 @@ test('移动版联调', async t => {
   await page.getByText('项目设置', { exact: true }).click();
   await page.getByText('题库维护', { exact: true }).click();
   await page.getByText('模型配置', { exact: true }).click();
+  const personal = page.locator('.mp-subcard').filter({hasText:'账号级个人密钥'}).first();
+  await personal.getByText('个人模型',{exact:true}).click();
+  await personal.getByPlaceholder('模型名',{exact:true}).fill('synthetic-account');
+  await personal.getByPlaceholder(/API Key/).fill('synthetic-account-token');
+  await personal.locator('.pm-form button[type=submit]').click();
+  await personal.getByText('生成模型已保存').waitFor();
+  assert.equal(await personal.getByPlaceholder(/API Key/).inputValue(), '');
   await page.getByText('导出全部 JSON', { exact: true }).waitFor();
   await fits();
   // A corrected question leaves the due queue, but its original mistake remains.
