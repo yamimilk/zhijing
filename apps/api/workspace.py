@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy.dialects.postgresql import insert
 
+from . import llm
 from .auth import now_utc
 from .database import (
     review_audit_logs,
@@ -33,6 +34,10 @@ from .review import (
     new_question_id,
     verify_cloze_evidence,
 )
+
+
+class GenerateRequest(BaseModel):
+    confirmedHost: StrictStr
 
 
 class CreateProjectRequest(BaseModel):
@@ -955,7 +960,6 @@ def build_workspace_router(engine, require_user) -> APIRouter:
 
     @router.post("/projects/{pid}/passages/{sid}/extract")
     def extract_candidates(pid: str, sid: str, user: dict = Depends(require_user)):
-        now = now_utc()
         with engine.begin() as conn:
             passage, superseded = _lock_passage_with_doc(conn, user["id"], pid, sid)
             if superseded:
@@ -971,75 +975,126 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                     "skipped": 0,
                     "gapReason": "原文中未检测到可唯一回读的考点证据，已停止出题",
                 }
-            existing_spans = {
-                (r.start_offset, r.end_offset)
-                for r in conn.execute(
-                    sa.select(review_questions.c.start_offset, review_questions.c.end_offset).where(
-                        sa.and_(
-                            review_questions.c.passage_id == sid,
-                            review_questions.c.user_id == user["id"],
-                            review_questions.c.status != "rejected",
-                        )
-                    )
-                ).fetchall()
-            }
-            created_items = []
-            skipped = 0
+            existing = _spans(conn, user["id"], sid)
+            selected = []
             for cand in candidates:
                 span = (cand["startOffset"], cand["endOffset"])
-                if span in existing_spans:
-                    skipped += 1
-                    continue
-                existing_spans.add(span)
-                qid = new_question_id()
-                initial_status = "suspended" if passage.has_conflict else "pending_review"
-                note = (
-                    "关联原文存在未决冲突，候选已隔离挂起"
-                    if passage.has_conflict
-                    else "规则抽取候选并已通过原文回读检查"
-                )
-                conn.execute(
-                    insert(review_questions).values(
-                        id=qid,
-                        user_id=user["id"],
-                        project_id=pid,
-                        passage_id=sid,
-                        chapter_title=passage.chapter_title,
-                        keypoint_title=cand["keypointTitle"],
-                        reason=cand["reason"],
-                        start_offset=cand["startOffset"],
-                        end_offset=cand["endOffset"],
-                        before_text=cand["before"],
-                        answer_text=cand["answer"],
-                        after_text=cand["after"],
-                        status=initial_status,
-                        review_note=note if passage.has_conflict else "",
-                        version=1,
-                        created_at=now,
-                        updated_at=now,
+                if span not in existing:
+                    selected.append(cand)
+                    existing.add(span)
+            created = _store(conn, passage, user["id"], selected, "extract_rule")
+            return dict(created=created, skipped=len(candidates) - len(selected), gapReason=None)
+
+    def _spans(conn, uid, sid):
+        return {
+            (r.start_offset, r.end_offset)
+            for r in conn.execute(
+                sa.select(review_questions.c.start_offset, review_questions.c.end_offset).where(
+                    sa.and_(
+                        review_questions.c.passage_id == sid,
+                        review_questions.c.user_id == uid,
+                        review_questions.c.status != "rejected",
                     )
                 )
-                audit_id = new_audit_id()
-                conn.execute(
-                    insert(review_audit_logs).values(
-                        id=audit_id,
-                        question_id=qid,
-                        user_id=user["id"],
-                        action="extract_rule",
-                        from_status="none",
-                        to_status=initial_status,
-                        note=note,
-                        created_at=now,
-                    )
+            ).fetchall()
+        }
+
+    def _store(conn, passage, uid, candidates, action, model=""):
+        pid, sid = passage.project_id, passage.id
+        created_items = []
+        now = now_utc()
+        for cand in candidates:
+            qid = new_question_id()
+            initial_status = "suspended" if passage.has_conflict else "pending_review"
+            note = (
+                "关联原文存在未决冲突，候选已隔离挂起"
+                if passage.has_conflict
+                else "规则抽取候选并已通过原文回读检查" if action == "extract_rule" else "原文回读通过"
+            )
+            if action == "extract_llm":
+                note = f"AI 提议 · {model} · {note}"[:500]
+            conn.execute(
+                insert(review_questions).values(
+                    id=qid,
+                    user_id=uid,
+                    project_id=pid,
+                    passage_id=sid,
+                    chapter_title=passage.chapter_title,
+                    keypoint_title=cand["keypointTitle"],
+                    reason=cand["reason"],
+                    start_offset=cand["startOffset"],
+                    end_offset=cand["endOffset"],
+                    before_text=cand["before"],
+                    answer_text=cand["answer"],
+                    after_text=cand["after"],
+                    status=initial_status,
+                    review_note=note if passage.has_conflict else "",
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
                 )
-                q_row = conn.execute(
-                    sa.select(review_questions).where(review_questions.c.id == qid)
-                ).first()
-                audits = conn.execute(
-                    sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
-                ).fetchall()
-                created_items.append(_serialize_question(q_row, passage, audits))
-        return {"created": created_items, "skipped": skipped, "gapReason": None}
+            )
+            audit_id = new_audit_id()
+            conn.execute(
+                insert(review_audit_logs).values(
+                    id=audit_id,
+                    question_id=qid,
+                    user_id=uid,
+                    action=action,
+                    from_status="none",
+                    to_status=initial_status,
+                    note=note,
+                    created_at=now,
+                )
+            )
+            q_row = conn.execute(
+                sa.select(review_questions).where(review_questions.c.id == qid)
+            ).first()
+            audits = conn.execute(
+                sa.select(review_audit_logs).where(review_audit_logs.c.question_id == qid)
+            ).fetchall()
+            created_items.append(_serialize_question(q_row, passage, audits))
+        return created_items
+
+    @router.get("/llm/status")
+    def model_status(user: dict = Depends(require_user)):
+        return llm.settings().status()
+
+    def _snapshot(row):
+        return (row.source_hash, content_hash(row.content), row.has_conflict, row.conflict_note)
+
+    @router.post("/projects/{pid}/passages/{sid}/generate")
+    def generate(pid: str, sid: str, body: GenerateRequest, user: dict = Depends(require_user)):
+        uid = user["id"]
+        with engine.begin() as conn:
+            passage, old = _lock_passage_with_doc(conn, uid, pid, sid)
+            if old:
+                raise HTTPException(400, "旧版原件片段已隔离")
+            if len(passage.content) > 6000:
+                raise HTTPException(400, "原文超过 6000 字，请拆分后再生成")
+            snapshot = _snapshot(passage)
+        cfg = llm.settings()
+        if cfg.reason:
+            raise HTTPException(503, cfg.reason)
+        if body.confirmedHost != cfg.host:
+            raise HTTPException(409, "接收方已变更，请重新确认")
+
+        with llm.generation_slot(uid):
+            proposals = llm.suggest(cfg, passage.content)
+            with engine.begin() as conn:
+                try:
+                    current, old = _lock_passage_with_doc(conn, uid, pid, sid)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    raise HTTPException(409, "片段已删除，请刷新") from None
+                if old or _snapshot(current) != snapshot:
+                    raise HTTPException(409, "片段状态已变更，请刷新后重试")
+                valid, rejected, skipped = llm.validate(current, proposals, _spans(conn, uid, sid))
+                created = _store(conn, current, uid, valid, "extract_llm", cfg.model)
+                gap = None if created or skipped else "模型候选均未通过原文证据校验，已停止出题"
+                return dict(created=created, skipped=skipped, rejected=rejected,
+                            gapReason=gap, model=cfg.model)
 
     @router.post("/projects/{pid}/questions", status_code=201)
     def create_question(pid: str, body: CreateQuestionRequest, user: dict = Depends(require_user)):
