@@ -570,6 +570,9 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                     sa.and_(user_projects.c.id == pid, user_projects.c.user_id == user["id"])
                 )
             )
+        import os
+        for slot in project.personal_models.values():
+            os.environ.pop(slot["ref"], None)
         for relpath in blobs_to_delete:
             delete_private_blob(relpath)
         return {"ok": True}
@@ -1100,10 +1103,10 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         return created_items
 
     @router.get("/llm/status")
-    def model_status(user: dict = Depends(require_user)):
+    def model_status(pid: str | None = None, user: dict = Depends(require_user)):
         with engine.connect() as c:
             try:
-                return profiles.selected(c, user["id"], "generate").status()
+                return profiles.selected(c, user["id"], "generate", pid).status()
             except HTTPException as exc:
                 return dict(configured=False, model="", host="", reason=exc.detail)
 
@@ -1120,13 +1123,16 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             if len(passage.content) > 6000:
                 raise HTTPException(400, "原文超过 6000 字，请拆分后再生成")
             snapshot = _snapshot(passage)
-            cfg = profiles.selected(conn, uid, "generate")
+            cfg = profiles.selected(conn, uid, "generate", pid)
         if cfg.reason:
             raise HTTPException(503, cfg.reason)
         if body.confirmedHost != cfg.host:
             raise HTTPException(409, "接收方已变更，请重新确认")
 
         with llm.generation_slot(uid):
+            with engine.connect() as conn:
+                if profiles.selected(conn, uid, "generate", pid) != cfg:
+                    raise HTTPException(409, "模型配置已变更，请重试")
             proposals = llm.suggest(cfg, passage.content)
             with engine.begin() as conn:
                 try:
@@ -1382,5 +1388,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
 
     learning.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
     bank.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
+    from . import personal
+    personal.install(router, engine, require_user)
     profiles.install(router, engine, require_user)
     return router

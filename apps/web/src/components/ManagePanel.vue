@@ -1332,7 +1332,7 @@ onMounted(() => {
           :aria-expanded="openSections.models"
           @click="toggleSection('models')"
         >
-          <span class="mp-sec-title">模型配置</span>
+          <span class="mp-sec-title">模型配置</span><small>账号默认</small>
           <span class="mp-sec-meta">
             <span v-if="modelsError && !openSections.models" class="mp-meta-error">加载出错</span>
             <span v-else>{{ modelsLoaded ? `${modelProfiles.length} 个预设` : '服务端预设' }}</span>

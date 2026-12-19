@@ -242,8 +242,8 @@ export function extractPassageCandidates(
   )
 }
 
-export function fetchLlmStatus(signal?: AbortSignal): Promise<LlmStatusResponse> {
-  return requestJson<LlmStatusResponse>('/api/workspace/llm/status', { signal })
+export function fetchLlmStatus(signal?: AbortSignal, pid?: string): Promise<LlmStatusResponse> {
+  return requestJson<LlmStatusResponse>('/api/workspace/llm/status' + (pid ? '?pid=' + encodeURIComponent(pid) : ''), { signal })
 }
 
 export function generatePassageCandidates(

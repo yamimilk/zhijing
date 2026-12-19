@@ -20,7 +20,12 @@ def choices(c, uid):
     return dict(row._mapping) if row else {"generate": "generate", "review": "review"}
 
 
-def selected(c, uid, kind):
+def selected(c, uid, kind, pid=None):
+    if pid:
+        from .personal import resolve
+        override = resolve(c, uid, pid, kind)
+        if override:
+            return override
     cfg = profiles().get(choices(c, uid)[kind])
     if not cfg:
         raise HTTPException(409, "已选择的模型已下线，请重新配置")
@@ -42,7 +47,7 @@ def install(router, engine, require_user):
         g, r = data.get("generate"), data.get("review")
         if (set(data) != {"generate", "review"} or not isinstance(g, str) or not isinstance(r, str)
                 or g not in slots or r not in slots or slots[g].reason or slots[r].reason
-                or slots[g].model == slots[r].model):
+                or slots[g].model.casefold() == slots[r].model.casefold()):
             raise HTTPException(400, "请选择两个已配置且名称不同的模型")
         with engine.begin() as c:
             c.execute(sa.text("""INSERT INTO model_choices VALUES (:u,:g,:r)

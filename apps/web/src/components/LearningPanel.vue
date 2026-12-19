@@ -1401,6 +1401,164 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else class="lp-body">
+      <!-- 5. Batch Model Jobs (Generate & Independent Review) -->
+      <div class="lp-block" aria-label="批量生成与独立模型审核任务">
+        <div class="lp-block-head">
+          <h4 class="lp-subtitle">全项目批量任务</h4>
+          <span
+            class="pill"
+            :class="hasRunningOrQueuedJobs ? 'pill-amber' : 'pill-muted'"
+          >
+            {{ hasRunningOrQueuedJobs ? `进行中 ${activeJobs.length}` : `共 ${panelData.jobs.length} 条` }}
+          </span>
+        </div>
+
+        <div class="lp-hosts-grid">
+          <div class="lp-host-card">
+            <div class="question-row-top">
+              <span class="studio-location">生成模型接收方（modelHost）</span>
+              <span
+                class="pill"
+                :class="panelData.modelHost ? 'pill-green' : 'pill-red'"
+              >
+                {{ panelData.modelHost ? '已配置' : '未配置' }}
+              </span>
+            </div>
+            <div class="lp-host-value">
+              {{ panelData.modelHost || '服务端未配置生成模型 host，无法外发' }}
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm btn-block"
+              :disabled="actionBusy || !panelData.modelHost"
+              :title="
+                panelData.modelHost
+                  ? `向 ${panelData.modelHost} 外发全项目有效片段生成题目`
+                  : 'modelHost 未配置'
+              "
+              @click="handleStartJob('generate')"
+            >
+              <Sparkles :size="14" />
+              <span>生成记忆题（{{ activePassageCount }} 片段）</span>
+            </button>
+          </div>
+
+          <div class="lp-host-card">
+            <div class="question-row-top">
+              <span class="studio-location">独立审核接收方（reviewHost）</span>
+              <span
+                class="pill"
+                :class="panelData.reviewHost ? 'pill-green' : 'pill-red'"
+              >
+                {{ panelData.reviewHost ? '已配置' : '未配置' }}
+              </span>
+            </div>
+            <div class="lp-host-value">
+              {{ panelData.reviewHost || '服务端未配置独立审核 host，无法外发' }}
+            </div>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm btn-block"
+              :disabled="actionBusy || !panelData.reviewHost"
+              :title="
+                panelData.reviewHost
+                  ? `向 ${panelData.reviewHost} 外发全项目待审题目独立审核`
+                  : 'reviewHost 未配置'
+              "
+              @click="handleStartJob('review')"
+            >
+              <ShieldCheck :size="14" />
+              <span>独立模型审核（{{ pendingQuestionCount }} 待审）</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="studio-location">
+          每次启动或重试均会弹窗确认全项目外发范围与目标接收方 host；独立审核结果仅作为发布门禁，人工审核流程始终保留。
+        </div>
+
+        <div v-if="polling" class="lp-polling-bar" role="status">
+          <RefreshCw :size="13" class="spin" />
+          <span>检测到进行中的任务，正在自动轮询状态...</span>
+        </div>
+        <div v-else-if="pollPausedByError" class="studio-block-box" role="alert">
+          <span>状态轮询已暂停，请点击上方「刷新」恢复同步。</span>
+        </div>
+
+        <div v-if="panelData.jobs.length === 0" class="studio-location lp-empty-hint">
+          暂无批量任务记录。
+        </div>
+        <div v-else class="lp-list">
+          <article v-for="job in panelData.jobs" :key="job.id" class="studio-item">
+            <div class="question-row-top">
+              <div class="question-tags">
+                <span class="pill pill-muted">
+                  <History :size="12" />
+                  {{ JOB_KIND_LABELS[job.kind] ?? job.kind }}
+                </span>
+                <span
+                  class="pill"
+                  :class="{
+                    'pill-green': job.status === 'completed',
+                    'pill-amber': job.status === 'queued' || job.status === 'running',
+                    'pill-red': job.status === 'failed',
+                    'pill-muted': job.status === 'cancelled',
+                  }"
+                >
+                  {{ JOB_STATUS_LABELS[job.status] ?? job.status }}
+                </span>
+              </div>
+              <span class="studio-location">
+                进度 {{ job.done }} / {{ job.total }}
+              </span>
+            </div>
+
+            <div class="lp-progress-track">
+              <div
+                class="lp-progress-fill"
+                :class="{ 'lp-progress-danger': job.status === 'failed' }"
+                :style="{ width: `${jobProgressPercent(job)}%` }"
+              ></div>
+            </div>
+
+            <div class="studio-counts-row">
+              <span class="pill pill-muted">产出 {{ job.created }}</span>
+              <span class="pill" :class="job.failed > 0 ? 'pill-red' : 'pill-muted'">
+                失败 {{ job.failed }}
+              </span>
+            </div>
+
+            <div v-if="job.message" class="studio-location">{{ job.message }}</div>
+
+            <div class="studio-action-bar">
+              <button
+                v-if="job.status === 'queued' || job.status === 'running'"
+                type="button"
+                class="btn btn-secondary btn-sm"
+                :disabled="actionBusy"
+                @click="handleCancelJob(job)"
+              >
+                <XCircle :size="14" />
+                <span>取消任务</span>
+              </button>
+              <button
+                v-if="job.status === 'failed' || job.status === 'cancelled'"
+                type="button"
+                class="btn btn-primary btn-sm"
+                :disabled="
+                  actionBusy ||
+                  (job.kind === 'review' ? !panelData.reviewHost : !panelData.modelHost)
+                "
+                @click="handleRetryJob(job)"
+              >
+                <RefreshCw :size="14" />
+                <span>重试（重新确认）</span>
+              </button>
+            </div>
+          </article>
+        </div>
+      </div>
+
       <!-- 1. Coverage & Gaps Overview -->
       <div class="lp-block" aria-label="覆盖率与缺口概览">
         <div class="lp-block-head">
@@ -1929,164 +2087,6 @@ onBeforeUnmount(() => {
                   </template>
                 </p>
               </div>
-            </div>
-          </article>
-        </div>
-      </div>
-
-      <!-- 5. Batch Model Jobs (Generate & Independent Review) -->
-      <div class="lp-block" aria-label="批量生成与独立模型审核任务">
-        <div class="lp-block-head">
-          <h4 class="lp-subtitle">全项目批量任务</h4>
-          <span
-            class="pill"
-            :class="hasRunningOrQueuedJobs ? 'pill-amber' : 'pill-muted'"
-          >
-            {{ hasRunningOrQueuedJobs ? `进行中 ${activeJobs.length}` : `共 ${panelData.jobs.length} 条` }}
-          </span>
-        </div>
-
-        <div class="lp-hosts-grid">
-          <div class="lp-host-card">
-            <div class="question-row-top">
-              <span class="studio-location">生成模型接收方（modelHost）</span>
-              <span
-                class="pill"
-                :class="panelData.modelHost ? 'pill-green' : 'pill-red'"
-              >
-                {{ panelData.modelHost ? '已配置' : '未配置' }}
-              </span>
-            </div>
-            <div class="lp-host-value">
-              {{ panelData.modelHost || '服务端未配置生成模型 host，无法外发' }}
-            </div>
-            <button
-              type="button"
-              class="btn btn-primary btn-sm btn-block"
-              :disabled="actionBusy || !panelData.modelHost"
-              :title="
-                panelData.modelHost
-                  ? `向 ${panelData.modelHost} 外发全项目有效片段生成题目`
-                  : 'modelHost 未配置'
-              "
-              @click="handleStartJob('generate')"
-            >
-              <Sparkles :size="14" />
-              <span>全项目批量生成（{{ activePassageCount }} 片段）</span>
-            </button>
-          </div>
-
-          <div class="lp-host-card">
-            <div class="question-row-top">
-              <span class="studio-location">独立审核接收方（reviewHost）</span>
-              <span
-                class="pill"
-                :class="panelData.reviewHost ? 'pill-green' : 'pill-red'"
-              >
-                {{ panelData.reviewHost ? '已配置' : '未配置' }}
-              </span>
-            </div>
-            <div class="lp-host-value">
-              {{ panelData.reviewHost || '服务端未配置独立审核 host，无法外发' }}
-            </div>
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm btn-block"
-              :disabled="actionBusy || !panelData.reviewHost"
-              :title="
-                panelData.reviewHost
-                  ? `向 ${panelData.reviewHost} 外发全项目待审题目独立审核`
-                  : 'reviewHost 未配置'
-              "
-              @click="handleStartJob('review')"
-            >
-              <ShieldCheck :size="14" />
-              <span>独立模型审核（{{ pendingQuestionCount }} 待审）</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="studio-location">
-          每次启动或重试均会弹窗确认全项目外发范围与目标接收方 host；独立审核结果仅作为发布门禁，人工审核流程始终保留。
-        </div>
-
-        <div v-if="polling" class="lp-polling-bar" role="status">
-          <RefreshCw :size="13" class="spin" />
-          <span>检测到进行中的任务，正在自动轮询状态...</span>
-        </div>
-        <div v-else-if="pollPausedByError" class="studio-block-box" role="alert">
-          <span>状态轮询已暂停，请点击上方「刷新」恢复同步。</span>
-        </div>
-
-        <div v-if="panelData.jobs.length === 0" class="studio-location lp-empty-hint">
-          暂无批量任务记录。
-        </div>
-        <div v-else class="lp-list">
-          <article v-for="job in panelData.jobs" :key="job.id" class="studio-item">
-            <div class="question-row-top">
-              <div class="question-tags">
-                <span class="pill pill-muted">
-                  <History :size="12" />
-                  {{ JOB_KIND_LABELS[job.kind] ?? job.kind }}
-                </span>
-                <span
-                  class="pill"
-                  :class="{
-                    'pill-green': job.status === 'completed',
-                    'pill-amber': job.status === 'queued' || job.status === 'running',
-                    'pill-red': job.status === 'failed',
-                    'pill-muted': job.status === 'cancelled',
-                  }"
-                >
-                  {{ JOB_STATUS_LABELS[job.status] ?? job.status }}
-                </span>
-              </div>
-              <span class="studio-location">
-                进度 {{ job.done }} / {{ job.total }}
-              </span>
-            </div>
-
-            <div class="lp-progress-track">
-              <div
-                class="lp-progress-fill"
-                :class="{ 'lp-progress-danger': job.status === 'failed' }"
-                :style="{ width: `${jobProgressPercent(job)}%` }"
-              ></div>
-            </div>
-
-            <div class="studio-counts-row">
-              <span class="pill pill-muted">产出 {{ job.created }}</span>
-              <span class="pill" :class="job.failed > 0 ? 'pill-red' : 'pill-muted'">
-                失败 {{ job.failed }}
-              </span>
-            </div>
-
-            <div v-if="job.message" class="studio-location">{{ job.message }}</div>
-
-            <div class="studio-action-bar">
-              <button
-                v-if="job.status === 'queued' || job.status === 'running'"
-                type="button"
-                class="btn btn-secondary btn-sm"
-                :disabled="actionBusy"
-                @click="handleCancelJob(job)"
-              >
-                <XCircle :size="14" />
-                <span>取消任务</span>
-              </button>
-              <button
-                v-if="job.status === 'failed' || job.status === 'cancelled'"
-                type="button"
-                class="btn btn-primary btn-sm"
-                :disabled="
-                  actionBusy ||
-                  (job.kind === 'review' ? !panelData.reviewHost : !panelData.modelHost)
-                "
-                @click="handleRetryJob(job)"
-              >
-                <RefreshCw :size="14" />
-                <span>重试（重新确认）</span>
-              </button>
             </div>
           </article>
         </div>

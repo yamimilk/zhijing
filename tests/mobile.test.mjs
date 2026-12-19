@@ -251,5 +251,15 @@ test('移动版联调', async t => {
   await spaced.getByText('错题历史', { exact: true }).click();
   await spaced.getByText('9日', { exact: true }).waitFor();
   await fits();
+  await page.locator('nav').getByText('练习', {exact:true}).click();
+  const home = page.getByRole('region', {name:'我的学习项目'});
+  await home.locator('input').fill('记忆项目');
+  await home.getByRole('button',{name:'新建',exact:true}).click();
+  await page.getByText('个人模型',{exact:true}).click();
+  await page.getByPlaceholder('模型名',{exact:true}).fill('synthetic-model');
+  await page.getByPlaceholder(/API Key/).fill('synthetic-key');
+  await page.locator('.pm-form button[type=submit]').click();
+  await page.getByText('生成模型已保存').waitFor();
+  await fits();
   assert.deepEqual(errors, []);
 });
