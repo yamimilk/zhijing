@@ -34,6 +34,7 @@ import PracticeView from './components/PracticeView.vue'
 import ReviewStudioView from './components/ReviewStudioView.vue'
 import ExamPanel from './components/ExamPanel.vue'
 import TrendPanel from './components/TrendPanel.vue'
+import SpacedPanel from './components/SpacedPanel.vue'
 import type {
   AuthSessionResponse,
   BankStatusFilter,
@@ -506,6 +507,16 @@ function startWrongPractice(customIds?: string[]): void {
     return
   }
   startSession('错题重练', 'wrong', ids, 0)
+}
+
+function startSpacedReview(ids: string[]): void {
+  const available = ids.filter(id => questionsById.value[id])
+  if (available.length !== ids.length || !available.length) {
+    actionError.value = '可练题目已变化，请刷新复习计划'
+    void refreshProjectsSilently()
+    return
+  }
+  startSession('间隔复习', 'wrong', available)
 }
 
 function startStarPractice(): void {
@@ -1261,6 +1272,11 @@ onMounted(() => {
 
       <!-- Tab 3: 复习 -->
       <template v-else-if="activeTab === 'review'">
+        <SpacedPanel
+          :key="currentUser.id + ':' + projectDetail.id"
+          :project="projectDetail"
+          @practice="startSpacedReview"
+        />
         <div class="segmented" role="tablist" aria-label="复习分类">
           <button
             type="button"

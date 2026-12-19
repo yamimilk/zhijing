@@ -228,5 +228,28 @@ test('移动版联调', async t => {
   await page.getByText('模型配置', { exact: true }).click();
   await page.getByText('导出全部 JSON', { exact: true }).waitFor();
   await fits();
+  // A corrected question leaves the due queue, but its original mistake remains.
+  await page.locator('nav').getByText('练习', { exact: true }).click();
+  await click('继续练习');
+  await page.locator('input').first().fill('9日');
+  await click('提交答案');
+  await click('查看原文');
+  await click('返回');
+  await page.locator('nav').getByText('复习', { exact: true }).click();
+  const spaced = page.getByRole('region', { name: '间隔复习' });
+  await spaced.getByText('错题历史', { exact: true }).click();
+  await spaced.getByText('9日', { exact: true }).waitFor();
+  await fits();
+  await spaced.getByRole('button', { name: /开始到期复习/ }).click();
+  await page.locator('input').first().fill('7日');
+  await click('提交答案');
+  await page.getByText('回答正确').waitFor();
+  await click('返回');
+  await spaced.getByText('今日已清').waitFor();
+  await spaced.getByText('复习计划', { exact: true }).click();
+  await spaced.getByText('连对 1 次').waitFor();
+  await spaced.getByText('错题历史', { exact: true }).click();
+  await spaced.getByText('9日', { exact: true }).waitFor();
+  await fits();
   assert.deepEqual(errors, []);
 });
