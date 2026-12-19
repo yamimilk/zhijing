@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "scripts": {
-    "test": "node scripts/python.mjs pytest -q && node --test tests/prototype.test.cjs",
+    "test": "node scripts/python.mjs pytest -q && node --test tests/prototype.test.cjs tests/ready.test.mjs",
     "api": "node scripts/python.mjs apps.api",
     "dev": "node scripts/dev.mjs",
     "build": "vue-tsc -p apps/web/tsconfig.json && vite build apps/web",
