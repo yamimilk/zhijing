@@ -7,7 +7,7 @@
 - 先完善网页流程，再做后端与模型，上传解析最后接入。涉及公网部署的内容暂不实施。禁止把真实教材、凭据、用户数据交给评审助手或提交到 Git。模型 API 密钥只放本机环境变量。
 - 现行分工：Claude 主控并编写前端、负责集成与自测；Codex 编写后端；DeepSeek 负责测试编写与回归验证；合入前 Claude 与 Codex 交叉审查。助手间通过本机 agent-cast 协作，只分享当前任务范围内的代码与合成数据。
 - 记录各方实际意见、测试结果、复核结论、修复和剩余风险。调用失败要明确标明。AI 意见不等于 GitHub Approve。
-- 合并须 Claude 与 Codex 交叉审查均无阻断项、DeepSeek 测试验证完成后，按 CONTRIBUTING.md 核对最新提交，使用 Merge commit 保留各条提交。
+- 合并须 Claude 与 Codex 交叉审查均无阻断项、DeepSeek 测试验证完成后，由 Claude 按 CONTRIBUTING.md 核对最新提交，使用 Merge commit 保留各条提交。DeepSeek 调用失败不算验证完成，须经用户明确同意。
 
 ## 分工变更记录（保留历史，不抹除）
 
