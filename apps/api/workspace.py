@@ -1,3 +1,4 @@
+from datetime import timedelta
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
@@ -622,7 +623,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                     )
                 )
                 mark_conflict = parsed["status"] == "needs_review"
-                for item in parsed["passages"]:
+                for position, item in enumerate(parsed["passages"]):
                     sid = new_passage_id()
                     conn.execute(
                         insert(source_passages).values(
@@ -637,7 +638,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                             has_conflict=mark_conflict,
                             conflict_note=parsed["error"] if mark_conflict else "",
                             version=1,
-                            created_at=now,
+                            created_at=now + timedelta(microseconds=position),
                         )
                     )
                     created_passages.append(_serialize_passage(_get_owned_passage(conn, user["id"], pid, sid)))
@@ -776,7 +777,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 )
 
                 mark_conflict = parsed["status"] == "needs_review"
-                for item in parsed["passages"]:
+                for position, item in enumerate(parsed["passages"]):
                     sid = new_passage_id()
                     conn.execute(
                         insert(source_passages).values(
@@ -791,7 +792,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                             has_conflict=mark_conflict,
                             conflict_note=parsed["error"] if mark_conflict else "",
                             version=next_version,
-                            created_at=now,
+                            created_at=now + timedelta(microseconds=position),
                         )
                     )
                     created_passages.append(_serialize_passage(_get_owned_passage(conn, user["id"], pid, sid)))
@@ -1388,7 +1389,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
 
     learning.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
     bank.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
-    from . import personal
+    from . import personal, exam_import
+    exam_import.install(router, engine, require_user, _store)
     personal.install(router, engine, require_user)
     profiles.install(router, engine, require_user)
     return router

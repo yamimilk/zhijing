@@ -1,6 +1,8 @@
 import type {
   AnswerResponse,
   AuthSessionResponse,
+  ExamAnalysisResponse,
+  ExamImportResponse,
   ExtractCandidatesResponse,
   LlmGenerateCandidatesResponse,
   LlmStatusResponse,
@@ -337,6 +339,30 @@ export function deleteWorkspaceDocument(
     `/api/workspace/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}`,
     {
       method: 'DELETE',
+    },
+  )
+}
+
+export function fetchDocumentExam(
+  projectId: string,
+  documentId: string,
+  signal?: AbortSignal,
+): Promise<ExamAnalysisResponse> {
+  return requestJson<ExamAnalysisResponse>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}/exam`,
+    { signal },
+  )
+}
+
+export function importDocumentExam(
+  projectId: string,
+  documentId: string,
+  version: number,
+): Promise<ExamImportResponse> {
+  return requestJson<ExamImportResponse>(
+    `/api/workspace/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(documentId)}/exam?version=${version}`,
+    {
+      method: 'POST',
     },
   )
 }
