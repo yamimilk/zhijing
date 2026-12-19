@@ -210,5 +210,23 @@ test('移动版联调', async t => {
   await click('查看原文');
   await page.locator('.source-panel').getByText(/收到通知后7日内提交/).waitFor();
 
+  await click('返回');
+  await click('开始模拟考试');
+  const exam = page.getByRole('region', { name: '考试与自定义组卷' });
+  await exam.getByPlaceholder('输入答案…').fill('7日');
+  await fits();
+  await click('交卷');
+  await click('确认交卷');
+  await exam.getByText('模拟考试成绩').waitFor();
+  await fits();
+  await page.locator('nav').getByText('统计').click();
+  await page.getByText('每日趋势', { exact: true }).waitFor();
+  await fits();
+  await page.locator('nav').getByText('审核').click();
+  await page.getByText('项目设置', { exact: true }).click();
+  await page.getByText('题库维护', { exact: true }).click();
+  await page.getByText('模型配置', { exact: true }).click();
+  await page.getByText('导出全部 JSON', { exact: true }).waitFor();
+  await fits();
   assert.deepEqual(errors, []);
 });

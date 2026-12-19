@@ -47,6 +47,7 @@ import type {
   WorkspaceProjectSummary,
 } from '../types'
 import LearningPanel, { type QuestionKind } from './LearningPanel.vue'
+import ManagePanel from './ManagePanel.vue'
 
 const props = defineProps<{
   userId: string
@@ -896,6 +897,15 @@ function toggleAudit(qid: string): void {
   }
 }
 
+async function refreshManagedProjects(): Promise<void> {
+  await loadProjects()
+}
+
+async function refreshModelChoices(): Promise<void> {
+  await loadLlmStatus()
+  handleLearningRefresh()
+}
+
 function handleLearningRefresh(): void {
   const pid = detail.value?.project.id
   if (!pid || formOwnerProjectId !== pid) return
@@ -1062,6 +1072,14 @@ onBeforeUnmount(() => {
       </form>
     </section>
 
+    <ManagePanel
+      v-show="!loadingList && !loadingDetail"
+      :key="detail?.project.id ?? 'empty'"
+      :detail="detail"
+      @refresh="void refreshManagedProjects()"
+      @projects="emit('projects-changed')"
+      @models="void refreshModelChoices()"
+    />
     <div v-if="loadingList || loadingDetail" class="card state-card">
       <div class="state-icon">
         <RefreshCw :size="20" class="spin" />

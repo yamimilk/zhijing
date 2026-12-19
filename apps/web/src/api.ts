@@ -140,12 +140,13 @@ export function submitQuestionAnswer(
   projectId: string,
   questionId: string,
   answer: string,
+  durationSeconds = 0,
 ): Promise<AnswerResponse> {
   return requestJson<AnswerResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/questions/${encodeURIComponent(questionId)}/answer`,
     {
       method: 'POST',
-      body: JSON.stringify({ answer }),
+      body: JSON.stringify({ answer, durationSeconds }),
     },
   )
 }
