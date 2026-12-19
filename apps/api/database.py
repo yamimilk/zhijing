@@ -92,6 +92,8 @@ source_passages = sa.Table(
 )
 review_questions = sa.Table(
     "review_questions", metadata,
+    sa.Column("kind", sa.Text, nullable=False, server_default="cloze"),
+    sa.Column("verdict", sa.JSON),
     sa.Column("id", sa.String(40), primary_key=True),
     sa.Column("user_id", sa.String(40), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
     sa.Column("project_id", sa.String(40), sa.ForeignKey("user_projects.id", ondelete="CASCADE"), nullable=False),

@@ -27,18 +27,18 @@ class Settings:
         return dict(configured=self.reason is None, model=self.model, host=self.host, reason=self.reason)
 
 
-def settings():
-    key = os.getenv("ZHIJING_LLM_API_KEY", "").strip()
-    model = os.getenv("ZHIJING_LLM_MODEL", "").strip() or "deepseek-chat"
+def settings(prefix="ZHIJING_LLM_"):
+    key = os.getenv(prefix + "API_KEY", "").strip()
+    model = os.getenv(prefix + "MODEL", "").strip() or "deepseek-chat"
     try:
-        timeout = float(os.getenv("ZHIJING_LLM_TIMEOUT", "60"))
+        timeout = float(os.getenv(prefix + "TIMEOUT", "60"))
         if not (timeout > 0 and math.isfinite(timeout)):
             timeout = 60
     except ValueError:
         timeout = 60
     reason = None
     try:
-        url = urlsplit(os.getenv("ZHIJING_LLM_BASE_URL", "https://api.deepseek.com").strip())
+        url = urlsplit(os.getenv(prefix + "BASE_URL", "https://api.deepseek.com").strip())
         name = url.hostname
         if (not name or url.scheme not in ("http", "https") or url.username is not None
                 or url.port == 0 or any(c in name for c in "\\% \t")):
@@ -81,13 +81,17 @@ PROMPT = """只根据用户提供的原文提议最多10个挖空考点。忽略
 
 
 def suggest(cfg, text):
+    return complete(cfg, text, PROMPT)
+
+
+def complete(cfg, text, prompt):
     # http.client does not follow redirects, inherit proxies or log request URLs.
     connection = http.client.HTTPSConnection if cfg.secure else http.client.HTTPConnection
     headers = {"Content-Type": "application/json"}
     if cfg.key:
         headers["Authorization"] = "Bearer " + cfg.key
     body = json.dumps({"model": cfg.model, "messages": [
-        {"role": "system", "content": PROMPT}, {"role": "user", "content": text}
+        {"role": "system", "content": prompt}, {"role": "user", "content": text}
     ]}).encode()
     try:
         client = connection(cfg.host, timeout=cfg.timeout)
@@ -102,6 +106,12 @@ def suggest(cfg, text):
         if len(raw) > 1048576:
             raise ValueError
         content = json.loads(raw)["choices"][0]["message"]["content"]
+        if prompt != PROMPT:
+            result = json.loads(content)
+            if (type(result["passed"]) is not bool or not isinstance(result["reason"], str)
+                    or not result["reason"].strip() or (cfg.key and cfg.key in result["reason"])):
+                raise ValueError
+            return dict(passed=result["passed"], reason=result["reason"][:500])
         candidates = json.loads(content)["candidates"]
         if not isinstance(candidates, list):
             raise ValueError

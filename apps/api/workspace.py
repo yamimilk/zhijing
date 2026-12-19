@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from sqlalchemy.dialects.postgresql import insert
 
+from starlette.concurrency import run_in_threadpool
 from . import llm
 from .auth import now_utc
 from .database import (
@@ -97,17 +98,21 @@ async def _read_upload_bytes(request: Request) -> bytes:
     if content_length:
         try:
             if int(content_length) > MAX_UPLOAD_BYTES:
-                raise HTTPException(413, "文件大小超过 5 MB 限制")
+                raise HTTPException(413, "文件大小超过 50 MB 限制")
         except ValueError:
             pass
     buf = bytearray()
     async for chunk in request.stream():
         if len(buf) + len(chunk) > MAX_UPLOAD_BYTES:
-            raise HTTPException(413, "文件大小超过 5 MB 限制")
+            raise HTTPException(413, "文件大小超过 50 MB 限制")
         buf.extend(chunk)
     if not buf:
         raise HTTPException(400, "上传文件内容为空")
     return bytes(buf)
+
+
+from . import learning
+from .formats import presentation
 
 
 def load_user_practice_projects(engine, user_id: str) -> dict:
@@ -121,6 +126,9 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
         if not proj_rows:
             return {}
         proj_ids = [r.id for r in proj_rows]
+        excluded = set()
+        for pid in proj_ids:
+            excluded.update(learning.blocked(learning.conflicts(conn, pid, learning.corpus(conn, pid))))
         q_rows = conn.execute(
             sa.select(
                 review_questions,
@@ -152,7 +160,8 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
 
     grouped_q: dict[str, list] = {pid: [] for pid in proj_ids}
     for row in q_rows:
-        grouped_q[row.project_id].append(row)
+        if row.passage_id not in excluded:
+            grouped_q[row.project_id].append(row)
 
     result = {}
     for p in proj_rows:
@@ -169,6 +178,7 @@ def load_user_practice_projects(engine, user_id: str) -> dict:
                 chapterId=cid,
                 before=q.before_text,
                 after=q.after_text,
+                **presentation(q.kind, q.id, q.answer_text, q.passage_content),
                 answer=q.answer_text,
                 source=q.passage_content,
                 location=q.passage_location or f"{q.chapter_title}",
@@ -303,6 +313,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
         )
         return {
             "id": q_row.id,
+            "kind": q_row.kind,
             "stableId": q_row.id,
             "projectId": q_row.project_id,
             "passageId": q_row.passage_id,
@@ -552,7 +563,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
 
         file_hash = bytes_sha256(data)
         doc_id = new_document_id()
-        parsed = parse_document(clean_name, ext, data)
+        parsed = await run_in_threadpool(parse_document, clean_name, ext, data)
         relpath = store_private_blob(user["id"], pid, doc_id, 1, data)
         now = now_utc()
         created_passages = []
@@ -638,7 +649,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 raise HTTPException(404, "资料文件不存在")
 
         file_hash = bytes_sha256(data)
-        parsed = parse_document(clean_name, ext, data)
+        parsed = await run_in_threadpool(parse_document, clean_name, ext, data)
         now = now_utc()
         new_relpath = ""
         old_relpath = ""
@@ -1210,6 +1221,7 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 sa.update(review_questions)
                 .where(review_questions.c.id == qid)
                 .values(
+                    verdict=({"passed": False, "reason": "修订后请重审"} if q_row.verdict else sa.null()),
                     keypoint_title=next_title,
                     reason=next_reason,
                     start_offset=next_start,
@@ -1290,6 +1302,8 @@ def build_workspace_router(engine, require_user) -> APIRouter:
                 passage_has_conflict=bool(passage.has_conflict) or superseded,
                 conflict_note=passage.conflict_note,
             )
+            if action == "approve":
+                learning.check_publication(conn, pid, q_row)
             if action == "approve" and not check["publishable"]:
                 raise HTTPException(400, "发布校验未通过：" + "；".join(check["blockReasons"]))
             if action in {"submit", "reopen"} and not check["evidenceOk"]:
@@ -1327,4 +1341,5 @@ def build_workspace_router(engine, require_user) -> APIRouter:
             ).fetchall()
         return _serialize_question(updated, passage, audits)
 
+    learning.install(router, engine, require_user, _get_owned_project, _lock_passage_with_doc, _spans, _store)
     return router
